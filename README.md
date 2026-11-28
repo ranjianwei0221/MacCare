@@ -1,6 +1,49 @@
-# Mac Care
+<div align="center">
+  <img src="docs/images/icon.png" alt="Mac Care Icon" width="96" />
+  <h1>Mac Care</h1>
+  <p>原生 SwiftUI / AppKit 编写的轻量级 macOS 系统健康监测、卡死急救与清理维护工具</p>
+  <p>
+    <img src="https://img.shields.io/badge/macOS-13.0%2B-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS 13.0+" />
+    <img src="https://img.shields.io/badge/Apple%20Silicon-arm64-34C759?style=flat-square" alt="Apple Silicon" />
+    <img src="https://img.shields.io/badge/Swift-5-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 5" />
+    <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
+    <a href="https://github.com/ranjianwei0221/MacCare/releases/tag/v4.0">
+      <img src="https://img.shields.io/badge/Release-v4.0-orange?style=flat-square" alt="Release v4.0" />
+    </a>
+  </p>
+</div>
 
-原生 SwiftUI / AppKit 编写的轻量级 macOS 系统健康监测、卡死急救与清理维护工具，零第三方依赖，打包体积约 2.6 MB。
+零第三方依赖，打包体积约 2.6 MB。
+
+## 界面预览
+
+### 概览与健康评分
+![Mac Care 概览与健康评分](docs/images/overview.png)
+
+### 核心页面一览
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong>卡死急救中心 &amp; 8 项组件一键重启</strong><br/><br/>
+      <img src="docs/images/freeze-rescue.png" alt="卡死急救中心" />
+    </td>
+    <td align="center" width="50%">
+      <strong>全量进程管理 &amp; 四级强杀策略</strong><br/><br/>
+      <img src="docs/images/process-manager.png" alt="全量进程管理" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong>一键体检、过期缓存扫描 &amp; 深度空间清理</strong><br/><br/>
+      <img src="docs/images/optimization.png" alt="清理与优化" />
+    </td>
+    <td align="center" width="50%">
+      <strong>菜单栏常驻极速急救弹窗</strong><br/><br/>
+      <img src="docs/images/menubar-rescue.png" alt="菜单栏极速急救" width="340" />
+    </td>
+  </tr>
+</table>
 
 ## 核心功能
 
