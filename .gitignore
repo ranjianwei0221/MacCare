@@ -1,0 +1,9 @@
+.DS_Store
+build/
+*.zip
+*.dmg
+*.log
+*.xcworkspace
+*.xcodeproj
+.swiftpm/
+MacCare.app.bak*
