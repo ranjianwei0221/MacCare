@@ -1,8 +1,8 @@
-import Foundation
-import Combine
 import AppKit
+import Combine
+import Foundation
 
-/// 状态与调度层：所有 @Published 写入回到主线程；采集串行化并带代际令牌防止乱序覆盖。
+/// 状态与调度层：所有 @Published 写入回到主线程；采集串行化，合并重复刷新请求。
 final class Optimizer: ObservableObject {
     @Published private(set) var snapshot = MetricsSnapshot.empty
     @Published private(set) var health = HealthAssessment.initial
@@ -22,7 +22,7 @@ final class Optimizer: ObservableObject {
     @Published var autoRefresh = true
     @Published var progress: Double = 0
     @Published var status = "准备就绪"
-    @Published var detail = "点击按钮开始检查当前用户环境"
+    @Published var detail = "检查会读取最新指标并扫描过期缓存，结束应用或清理文件均需你确认。"
     @Published var actionResult = ""
     @Published var actionResultIsWarning = false
 
@@ -33,16 +33,40 @@ final class Optimizer: ObservableObject {
     @Published var processSort: ProcessSort = .cpu
     @Published var processFilter: ProcessFilter = .all
     @Published var processSearchText = ""
-    @Published var pendingTerminateProcess: ProcessItem?
+    @Published var pendingTerminateProcess: ProcessItem? {
+        didSet {
+            guard let p = pendingTerminateProcess else { return }
+            exitPlan = Maintenance.plan(p, tree: pendingTerminateTree, all: snapshot.allProcesses)
+        }
+    }
+    private(set) var exitPlan: [ProcessItem] = []
+    @Published var reviewedFiles: ReviewList?
+    @Published var markedPaths = Set<String>()
+    @Published var deleteConfirmed = false
+    @Published var pendingAgent: LaunchAgentItem?
+    @Published var smartReport: SmartOptimizeReport?
+    @Published var grouped = true
+    @Published var expanded = Set<Int32>()
+    @Published var minutes = 30
+    private(set) var groups = [AppGroup]()
+    private var monitor = Monitor()
+    var history: [Trend] { monitor.history }
+    private var disk = DiskCache()
+    private var sampling = false
+    private var queued = false
+    private var queuedFull = false
+    private var queuedDisk = false
+    private var callbacks: [(MetricsSnapshot) -> Void] = []
+    @Published private(set) var memoryList: [ProcessItem] = []
+    var busy: Bool { isRunning || isScanningCaches || isScanningExtraCleanup }
     @Published var pendingForceTerminate = false
     @Published var pendingTerminateTree = false
     @Published var inspectedProcess: ProcessItem?
 
     // 系统组件急救确认与菜单栏内联确认
     @Published var pendingQuickAction: SystemQuickAction?
-    @Published var menuBarConfirmProcess: ProcessItem?
+
     @Published var menuBarConfirmAction: SystemQuickAction?
-    @Published var confirmEmptyTrash = false
     @Published var confirmCleanDev = false
 
     // 释放内存（交互式勾选 Sheet）
@@ -50,7 +74,19 @@ final class Optimizer: ObservableObject {
     @Published var selectedMemoryReleasePIDs: Set<Int32> = []
 
     // 缓存扫描与按应用勾选清理
-    @Published var cacheDaysThreshold: Int = 7
+    @Published var cacheDaysThreshold: Int = 7 {
+        didSet {
+            if oldValue != cacheDaysThreshold {
+                cacheScan = nil
+                selectedCacheBundles = []
+                lastCheckSteps = []
+                status = "过期天数已更新"
+                detail = "请重新扫描"
+                progress = 0
+                actionResult = ""
+            }
+        }
+    }
     @Published var cacheScan: CacheScanResult?
     @Published var isScanningCaches = false
     @Published var showCacheCleanSheet = false
@@ -73,7 +109,7 @@ final class Optimizer: ObservableObject {
     private let slowQueue = DispatchQueue(label: "local.mac-care.slow", qos: .utility)
     private let maintenanceQueue = DispatchQueue(label: "local.mac-care.maintenance", qos: .userInitiated)
     private let cpuSampler = CPUSampler()
-    private var generation: UInt64 = 0
+
     private var timer: AnyCancellable?
     private var workspaceObserver: NSObjectProtocol?
     private var started = false
@@ -106,7 +142,8 @@ final class Optimizer: ObservableObject {
     private func observeActiveApp() {
         guard workspaceObserver == nil else { return }
         if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier != getpid() {
+            front.processIdentifier != getpid()
+        {
             lastExternalAppPID = front.processIdentifier
         }
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -115,7 +152,8 @@ final class Optimizer: ObservableObject {
             queue: .main
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  app.processIdentifier != getpid() else { return }
+                app.processIdentifier != getpid()
+            else { return }
             self?.lastExternalAppPID = app.processIdentifier
         }
     }
@@ -126,10 +164,11 @@ final class Optimizer: ObservableObject {
             .autoconnect()
             .sink { [weak self] _ in
                 guard let self,
-                      self.autoRefresh,
-                      !self.isRunning,
-                      !self.isScanningCaches,
-                      !self.isScanningExtraCleanup else { return }
+                    self.autoRefresh,
+                    !self.isRunning,
+                    !self.isScanningCaches,
+                    !self.isScanningExtraCleanup
+                else { return }
                 self.refreshMetrics()
             }
     }
@@ -147,7 +186,7 @@ final class Optimizer: ObservableObject {
                 refreshMetrics(forceProcesses: true)
             }
         } else {
-            // 主窗口关闭但菜单栏常驻时，降频为 10 秒超轻量采集（不跑 ps）
+            // 常驻时降至 10 秒，持续高负载时补采进程。
             startTimer(interval: 10)
         }
     }
@@ -182,46 +221,63 @@ final class Optimizer: ObservableObject {
         return map
     }
 
-    func refreshMetrics(forceProcesses: Bool = false) {
-        generation &+= 1
-        let token = generation
-
-        let needsProcesses = forceProcesses || (isMainWindowVisible && (selectedTab == 0 || selectedTab == 1 || selectedTab == 2))
-        let lightweightOnly = !isMainWindowVisible && !forceProcesses
-        let runningApps = needsProcesses ? collectRunningAppsMap() : [:]
-
+    func refreshMetrics(
+        forceProcesses: Bool = false, forceDisk: Bool = false, after: ((MetricsSnapshot) -> Void)? = nil
+    ) {
+        if sampling {
+            queued = true
+            queuedFull = queuedFull || forceProcesses
+            queuedDisk = queuedDisk || forceDisk
+            if let after { callbacks.append(after) }
+            return
+        }
+        sampling = true
+        let full = forceProcesses || (isMainWindowVisible && selectedTab < 3) || monitor.alert
+        let apps = full ? collectRunningAppsMap() : [:]
         probeQueue.async {
-            let fresh: MetricsSnapshot
-            if lightweightOnly {
-                fresh = SystemProbe.collectLightweight(sampler: self.cpuSampler)
-            } else {
-                fresh = SystemProbe.collect(
-                    sampler: self.cpuSampler,
-                    includeProcesses: needsProcesses,
-                    runningApps: runningApps
-                )
-            }
-
+            let fresh = SystemProbe.collect(
+                sampler: self.cpuSampler, includeProcesses: full, diskCache: self.disk, forceDisk: forceDisk,
+                runningApps: apps)
+            let groups = full ? AppGroup.build(fresh.allProcesses) : []
             DispatchQueue.main.async {
-                guard token == self.generation else { return }
-                var merged = fresh
-                if !needsProcesses {
-                    merged.allProcesses = self.snapshot.allProcesses
-                    merged.processes = self.snapshot.processes
-                    merged.memoryProcesses = self.snapshot.memoryProcesses
-                    merged.freezeSuspects = self.snapshot.freezeSuspects
-                    merged.ppidFanOuts = self.snapshot.ppidFanOuts
-                    merged.kernelTaskHint = self.snapshot.kernelTaskHint
-                    merged.totalProcessCount = self.snapshot.totalProcessCount
-                    merged.processesAvailable = self.snapshot.processesAvailable
+                var next = fresh
+                if !full {
+                    let old = self.snapshot
+                    next.allProcesses = old.allProcesses
+                    next.processes = old.processes
+                    next.memoryProcesses = old.memoryProcesses
+                    next.totalProcessCount = old.totalProcessCount
+                    next.processDate = old.processDate
+                    next.processesAvailable = old.processesAvailable
+                    if let date = old.processDate, fresh.sampledAt.timeIntervalSince(date) <= 18 {
+                        next.freezeSuspects = old.freezeSuspects
+                        next.ppidFanOuts = old.ppidFanOuts
+                        next.kernelTaskHint = old.kernelTaskHint
+                    }
+                } else {
+                    self.groups = groups
                 }
-                if merged.cpu == nil { merged.cpu = self.snapshot.cpu }
-                self.snapshot = merged
-                self.health = Health.evaluate(merged)
+                if next.cpu == nil { next.cpu = self.snapshot.cpu }
+                self.monitor.record(&next, processes: full)
+                self.snapshot = next
+                self.health = Health.evaluate(next)
+                self.sampling = false
+                if self.queued {
+                    let pending = self.callbacks
+                    let needFull = self.queuedFull
+                    let needDisk = self.queuedDisk
+                    self.queued = false
+                    self.queuedFull = false
+                    self.queuedDisk = false
+                    self.callbacks = []
+                    self.refreshMetrics(forceProcesses: needFull, forceDisk: needDisk) { value in
+                        pending.forEach { $0(value) }
+                    }
+                }
+                after?(next)
             }
         }
     }
-
     func refreshProfile() {
         probeQueue.async {
             let value = SystemProbe.profile()
@@ -255,110 +311,235 @@ final class Optimizer: ObservableObject {
         return SystemProbe.parentChain(for: process.pid, in: map)
     }
 
-    // MARK: 一键检查与优化（只读体检 + 刷新本地 DNS，展示每步结果）
-
     func optimize() {
-        guard !isRunning else { return }
+        guard !busy, !showCacheCleanSheet, reviewedFiles == nil, !showMemoryReleaseSheet else { return }
         isRunning = true
         isScanningCaches = true
-        progress = 0
-        status = "正在检查系统…"
-        detail = "采集状态并只读扫描，不会自动删除文件或强杀应用"
+        status = "正在读取最新系统指标…"
+        detail = "检查期间不退出应用、不删除文件，也不刷新网络设置。"
         actionResult = ""
-        actionResultIsWarning = false
+        progress = 0.1
         lastCheckSteps = []
         let days = cacheDaysThreshold
-        Logger.shared.log("开始一键检查与优化（v4.0）")
-
-        struct Step {
-            let title: String
-            let detail: String
-            let run: () -> (summary: String, ok: Bool)
-        }
-
-        let steps: [Step] = [
-            Step(title: "检查系统负载与卡死风险", detail: "评估 Load Average、温控状态与异常进程") { [weak self] in
-                guard let self else { return ("完成", true) }
-                let load = SystemProbe.readLoadInfo()
-                let suspectsCount = self.snapshot.freezeSuspects.count
-                if !load.isOverloaded && suspectsCount == 0 {
-                    return ("负载正常（\(String(format: "%.2f", load.load1)) / \(load.logicalCores) 核），未发现卡死进程", true)
-                }
-                return ("负载 \(String(format: "%.2f", load.load1)) / \(load.logicalCores) 核，发现 \(suspectsCount) 个异常/高占用嫌疑进程", false)
-            },
-            Step(title: "检查磁盘空间", detail: "读取 APFS 可用空间") {
-                let free = SystemProbe.diskFreeBytes()
-                return free >= 0
-                    ? ("可用 \(Format.bytes(free))", free >= 25 * 1_073_741_824)
-                    : ("读取失败", false)
-            },
-            Step(title: "扫描过期缓存", detail: "只读扫描 \(days) 天前未修改的普通缓存文件") { [weak self] in
+        refreshMetrics(forceProcesses: true, forceDisk: true) { m in
+            let high = m.sustainedLoad || m.loadInfo.isOverloaded
+            let count = m.freezeSuspects.count
+            let load = String(format: "%.2f / %d 核", m.loadInfo.load1, m.loadInfo.logicalCores)
+            let results = [
+                CheckStepResult(
+                    title: "负载与进程",
+                    summary: m.processesAvailable
+                        ? "负载 \(load) · 持续异常 \(count) 项 · 进程采样 \(Format.time(m.sampledAt))" : "进程数据暂不可用",
+                    ok: m.processesAvailable && !high && count == 0),
+                CheckStepResult(
+                    title: "内存压力",
+                    summary: "\(m.memoryPressure.label) · 已压缩 " + String(format: "%.1f GB", m.memoryCompressedGB),
+                    ok: m.memoryPressure == .normal),
+                CheckStepResult(
+                    title: "磁盘可用", summary: m.diskFreeGB >= 0 ? String(format: "%.1f GB", m.diskFreeGB) : "无法读取",
+                    ok: m.diskFreeGB >= 25),
+            ]
+            self.lastCheckSteps = results
+            self.progress = 0.65
+            self.status = "扫描 \(days) 天前的缓存…"
+            self.maintenanceQueue.async {
                 let scan = CacheScanner.scan(olderThanDays: days)
-                DispatchQueue.main.async { self?.cacheScan = scan }
-                if scan.isEmpty {
-                    return ("未发现过期缓存", true)
+                let note =
+                    "\(scan.count) 个可选文件 · \(Format.bytes(scan.totalBytes))" + (scan.incomplete ? " · 部分目录未扫完" : "")
+                Logger.shared.log("只读体检 · \(note)")
+                DispatchQueue.main.async {
+                    self.cacheScan = scan
+                    self.lastCheckSteps =
+                        results + [CheckStepResult(title: "缓存扫描", summary: note, ok: !scan.incomplete)]
+                    self.isRunning = false
+                    self.isScanningCaches = false
+                    self.progress = 1
+                    self.status = "系统体检完成"
+                    self.detail = Health.evaluate(m).recommendation
+                    self.result("未更改系统设置或删除文件。可在下方选择要处理的项目。", true)
                 }
-                return ("发现 \(scan.bundles.count) 个目录共 \(scan.count) 项（\(Format.bytes(scan.totalBytes))），可勾选清理", true)
-            },
-            Step(title: "刷新 DNS 缓存", detail: "刷新当前用户本地解析缓存") {
-                let dns = Maintenance.flushDNS()
-                return (dns.text, dns.ok)
-            },
-            Step(title: "评估内存与高占用进程", detail: "检查内核内存压力与后台占用") { [weak self] in
-                guard let self else { return ("完成", true) }
-                let pressure = self.snapshot.memoryPressure
-                let candidateCount = self.memoryReleaseCandidates.count
-                if pressure == .normal && candidateCount == 0 {
-                    return ("内存压力正常，无明显高占用后台进程", true)
-                }
-                return ("内存压力\(pressure.label)，发现 \(candidateCount) 个可释放的高内存进程", pressure == .normal)
             }
-        ]
+        }
+    }
+    func smartOptimize() {
+        guard !busy, !showCacheCleanSheet, reviewedFiles == nil, !showMemoryReleaseSheet else { return }
+        isRunning = true
+        isScanningCaches = true
+        smartReport = nil
+        lastCheckSteps = []
+        actionResult = ""
+        progress = 0.08
+        status = "智能优化：正在采集系统状态…"
+        detail = "将进行双次核验采样，自动识别并结束卡死或持续异常进程。"
+        let days = cacheDaysThreshold
+        let frontPID = lastExternalAppPID
 
-        maintenanceQueue.async {
-            var results: [CheckStepResult] = []
-            for (index, step) in steps.enumerated() {
-                DispatchQueue.main.async {
-                    self.status = step.title
-                    self.detail = step.detail
-                    self.progress = Double(index) / Double(steps.count)
+        refreshMetrics(forceProcesses: true, forceDisk: true) { sample1 in
+            let beforeHealth = Health.evaluate(sample1)
+            self.progress = 0.28
+            self.status = "正在进行二次核验采样，过滤瞬时波动…"
+            self.maintenanceQueue.async {
+                Thread.sleep(forTimeInterval: 1.5)
+                let apps = DispatchQueue.main.sync { self.collectRunningAppsMap() }
+                var sample2 = SystemProbe.collect(
+                    sampler: self.cpuSampler, includeProcesses: true, diskCache: self.disk, forceDisk: false,
+                    runningApps: apps)
+                if sample2.cpu == nil { sample2.cpu = sample1.cpu }
+                let liveByPID = Dictionary(
+                    sample2.allProcesses.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+                sample2.freezeSuspects = sample1.freezeSuspects.filter { suspect in
+                    guard let live = liveByPID[suspect.process.pid] else { return false }
+                    return live.stamp == suspect.process.stamp
+                        && live.executablePath == suspect.process.executablePath
                 }
-                let outcome = step.run()
-                let entry = CheckStepResult(title: step.title, summary: outcome.summary, ok: outcome.ok)
-                results.append(entry)
-                Logger.shared.log("\(step.title)：\(outcome.summary)")
+
+                let candidates = SmartOptimizer.detectAbnormal(
+                    sample1: sample1, sample2: sample2, frontmostPID: frontPID)
+                let pendingPriv = candidates.filter(\.requiresAdmin)
+                let zombies = candidates.filter { $0.category == .zombieProcess }
+
                 DispatchQueue.main.async {
-                    self.lastCheckSteps = results
-                    self.progress = Double(index + 1) / Double(steps.count)
+                    self.progress = 0.52
+                    self.status = "正在自动处理异常进程…"
+                }
+                let handled = SmartOptimizer.executeAutoTerminate(candidates)
+
+                DispatchQueue.main.async {
+                    self.progress = 0.72
+                    self.status = "正在刷新 DNS 并扫描过期缓存…"
+                }
+                let dns = Maintenance.flushDNS()
+                let scan = CacheScanner.scan(olderThanDays: days)
+
+                DispatchQueue.main.async {
+                    self.progress = 0.88
+                    self.status = "正在复测优化后系统状态…"
+                    self.refreshMetrics(forceProcesses: true, forceDisk: true) { afterSnap in
+                        let afterHealth = Health.evaluate(afterSnap)
+                        let exitedCount = handled.filter(\.succeeded).count
+                        let procSummary: String
+                        if handled.isEmpty && pendingPriv.isEmpty && zombies.isEmpty {
+                            procSummary = "未发现持续异常或卡死进程"
+                        } else {
+                            var bits: [String] = []
+                            if !handled.isEmpty { bits.append("已自动处理 \(exitedCount)/\(handled.count) 项") }
+                            if !pendingPriv.isEmpty { bits.append("需管理员授权 \(pendingPriv.count) 项") }
+                            if !zombies.isEmpty { bits.append("僵尸进程 \(zombies.count) 项") }
+                            procSummary = bits.joined(separator: " · ")
+                        }
+                        let scanNote =
+                            "\(scan.count) 个可选文件 · \(Format.bytes(scan.totalBytes))"
+                            + (scan.incomplete ? " · 部分目录未扫完" : "")
+                        let steps = [
+                            CheckStepResult(
+                                title: "异常进程智能处置",
+                                summary: procSummary,
+                                ok: pendingPriv.isEmpty && handled.allSatisfy(\.succeeded)),
+                            CheckStepResult(
+                                title: "DNS 缓存刷新",
+                                summary: dns.text,
+                                ok: dns.ok),
+                            CheckStepResult(
+                                title: "缓存扫描",
+                                summary: scanNote,
+                                ok: !scan.incomplete),
+                            CheckStepResult(
+                                title: "健康评分变化",
+                                summary: "\(beforeHealth.score) → \(afterHealth.score) · 内存压力 \(sample1.memoryPressure.label) → \(afterSnap.memoryPressure.label)",
+                                ok: afterHealth.score >= 80),
+                        ]
+                        let report = SmartOptimizeReport(
+                            executedAt: Date(),
+                            beforeHealthScore: beforeHealth.score,
+                            afterHealthScore: afterHealth.score,
+                            beforeCPU: sample1.cpu,
+                            afterCPU: afterSnap.cpu,
+                            beforeMemoryPressure: sample1.memoryPressure,
+                            afterMemoryPressure: afterSnap.memoryPressure,
+                            handledProcesses: handled,
+                            pendingPrivilegedProcesses: pendingPriv,
+                            zombieProcesses: zombies,
+                            dnsFlushed: dns.ok,
+                            dnsMessage: dns.text,
+                            cacheScan: scan,
+                            steps: steps
+                        )
+                        Logger.shared.log("智能优化完成 · \(report.summary)")
+                        self.cacheScan = scan
+                        self.lastCheckSteps = steps
+                        self.smartReport = report
+                        self.isRunning = false
+                        self.isScanningCaches = false
+                        self.progress = 1.0
+                        self.status = "智能优化完成"
+                        self.detail = report.summary
+                        self.result(report.summary, pendingPriv.isEmpty && handled.allSatisfy(\.succeeded))
+                    }
                 }
             }
+        }
+    }
+    func terminateSmartPrivileged() {
+        guard let report = smartReport, !report.pendingPrivilegedProcesses.isEmpty, !busy else { return }
+        let pending = report.pendingPrivilegedProcesses
+        let targets = pending.map(\.process)
+        isRunning = true
+        actionResult = "正在请求管理员授权结束异常系统进程…"
+        actionResultIsWarning = false
+        maintenanceQueue.async {
+            let res = Maintenance.requestExit(targets, force: true, tree: false, escalate: true)
+            Logger.shared.log("智能优化 · 管理员结束系统进程 · \(res.text)")
             DispatchQueue.main.async {
-                self.isScanningCaches = false
                 self.isRunning = false
-                self.progress = 1
-                self.status = "系统检查完成"
-                self.detail = "已汇总检查结果。清理缓存、强杀进程或释放内存均由你确认后执行。"
-                self.actionResult = "检查完成，未自动删除任何文件"
-                self.actionResultIsWarning = false
+                if var updated = self.smartReport {
+                    var stillPending: [AbnormalCandidate] = []
+                    for candidate in pending {
+                        let p = candidate.process
+                        let exited =
+                            !Maintenance.isProcessAlive(pid: p.pid)
+                            || (ProcessStamp.read(p.pid).map { $0 != p.stamp } ?? false)
+                        if exited {
+                            updated.handledProcesses.append(
+                                SmartProcessActionResult(
+                                    id: p.pid,
+                                    process: p,
+                                    reason: candidate.reason,
+                                    method: "管理员已强制结束",
+                                    succeeded: true,
+                                    detail: "\(p.displayName) (PID \(p.pid)) 已退出（系统组件将按需自动重启）"
+                                ))
+                        } else {
+                            stillPending.append(candidate)
+                        }
+                    }
+                    updated.pendingPrivilegedProcesses = stillPending
+                    self.smartReport = updated
+                }
+                self.result(res.text, res.ok)
                 self.refreshMetrics(forceProcesses: true)
             }
         }
     }
-
-    // MARK: 缓存（扫描 → 分目录勾选 → 清理）
-
+    func result(_ text: String, _ ok: Bool) {
+        actionResult = text
+        actionResultIsWarning = !ok
+    }
     func scanCaches() {
-        guard !isScanningCaches, !isRunning else { return }
+        guard !busy else { return }
         isScanningCaches = true
+        cacheScan = nil
         actionResult = ""
         let days = cacheDaysThreshold
         maintenanceQueue.async {
             let scan = CacheScanner.scan(olderThanDays: days)
-            Logger.shared.log("缓存扫描（>\(days)天）：检查 \(scan.scannedCount) 项，可清理 \(scan.bundles.count) 个目录 / \(scan.count) 项 / \(Format.bytes(scan.totalBytes))，跳过 \(scan.skippedBundles.count) 个受保护目录")
+            Logger.shared.log(
+                "缓存扫描（>\(days)天）：检查 \(scan.scannedCount) 项，可清理 \(scan.bundles.count) 个目录 / \(scan.count) 项 / \(Format.bytes(scan.totalBytes))，跳过 \(scan.skippedBundles.count) 个受保护目录"
+            )
             DispatchQueue.main.async {
                 self.cacheScan = scan
                 self.isScanningCaches = false
-                self.actionResult = scan.isEmpty
+                self.actionResult =
+                    scan.isEmpty
                     ? "扫描完成：未发现 \(days) 天前的过期缓存"
                     : "扫描完成：\(scan.bundles.count) 个目录共 \(scan.count) 项（\(Format.bytes(scan.totalBytes))）"
                 self.actionResultIsWarning = false
@@ -368,7 +549,7 @@ final class Optimizer: ObservableObject {
 
     func prepareCacheCleanSheet() {
         guard let scan = cacheScan, !scan.isEmpty else { return }
-        selectedCacheBundles = Set(scan.bundles.map(\.bundleName))
+        selectedCacheBundles = []
         showCacheCleanSheet = true
     }
 
@@ -386,158 +567,88 @@ final class Optimizer: ObservableObject {
             .reduce(0) { $0 + $1.fileCount }
     }
 
+    private func performClean(_ run: @escaping () -> CleanResult) {
+        guard !busy else { return }
+        isRunning = true
+        status = "正在复核并清理文件…"
+        detail = "跳过已被修改、替换或移走的文件。"
+        progress = 0
+        lastCheckSteps = []
+        maintenanceQueue.async {
+            let res = run()
+            DispatchQueue.main.async {
+                self.cacheScan = nil
+                self.extraCleanup = nil
+                self.selectedDevCachePaths = []
+                self.selectedCacheBundles = []
+                self.isRunning = false
+                self.status = "清理完成"
+                self.progress = 1
+                self.detail = res.message
+                self.result(res.message, res.failed == 0 && res.skipped == 0)
+                self.refreshMetrics(forceDisk: true)
+            }
+        }
+    }
     func cleanSelectedCaches() {
-        guard let scan = cacheScan, !isRunning else { return }
-        let chosen = scan.bundles.filter { selectedCacheBundles.contains($0.bundleName) }
-        guard !chosen.isEmpty else { return }
-
+        guard let s = cacheScan, s.daysThreshold == cacheDaysThreshold, !busy else { return }
+        let selected = s.bundles.filter { selectedCacheBundles.contains($0.bundleName) }
+        guard !selected.isEmpty else { return }
         showCacheCleanSheet = false
-        isRunning = true
-        status = "正在清理所选过期缓存…"
-        detail = "仅删除勾选目录中 \(scan.daysThreshold) 天前修改的普通文件，保留目录与数据库"
-
-        maintenanceQueue.async {
-            let result = CacheScanner.clean(bundles: chosen)
-            let remaining = scan.bundles.filter { !self.selectedCacheBundles.contains($0.bundleName) }
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.status = "缓存清理完成"
-                self.detail = "已清理 \(result.cleanedBundleCount) 个目录，删除 \(result.removed) 项，失败 \(result.failed) 项"
-                self.actionResult = "释放约 \(Format.bytes(result.reclaimedBytes))（删除 \(result.removed) 项）"
-                self.actionResultIsWarning = (result.failed > 0 && result.removed == 0)
-                if remaining.isEmpty {
-                    self.cacheScan = nil
-                } else {
-                    var updated = scan
-                    updated.bundles = remaining
-                    self.cacheScan = updated
-                }
-                self.selectedCacheBundles.removeAll()
-                self.refreshMetrics()
-            }
-        }
+        performClean { CacheScanner.clean(bundles: selected) }
     }
-
-    // MARK: 深度清理（只读扫描：旧日志 / 开发缓存 / 废纸篓）
-
     func scanExtraCleanup() {
-        guard !isScanningExtraCleanup, !isRunning else { return }
+        guard !busy else { return }
         isScanningExtraCleanup = true
+        extraCleanup = nil
+        selectedDevCachePaths = []
         maintenanceQueue.async {
-            let res = ExtraCleaner.scanAll(olderThanDays: 14)
+            let scan = ExtraCleaner.scanAll()
             DispatchQueue.main.async {
-                self.extraCleanup = res
-                self.selectedDevCachePaths = Set(res.devCaches.map(\.path))
+                self.extraCleanup = scan
                 self.isScanningExtraCleanup = false
-                self.actionResult = "深度扫描完成：旧日志 \(Format.bytes(res.oldLogsBytes)) · 开发缓存 \(Format.bytes(res.devCaches.reduce(0) { $0 + $1.totalBytes })) · 废纸篓 \(Format.bytes(res.trashBytes))"
-                self.actionResultIsWarning = false
+                self.result(scan.incomplete ? "部分目录不可读或已达到扫描上限，仅列出核实的文件。" : "深度扫描完成，未改动文件。", !scan.incomplete)
             }
         }
     }
-
-    func cleanOldLogs() {
-        guard let scan = extraCleanup, !scan.oldLogFiles.isEmpty, !isRunning else { return }
-        isRunning = true
-        maintenanceQueue.async {
-            let res = ExtraCleaner.cleanOldLogs(scan.oldLogFiles)
-            let refreshed = ExtraCleaner.scanAll(olderThanDays: 14)
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.extraCleanup = refreshed
-                self.actionResult = "旧日志清理完成：删除 \(res.removed) 项，释放 \(Format.bytes(res.reclaimedBytes))"
-                self.actionResultIsWarning = (res.failed > 0 && res.removed == 0)
-                self.refreshMetrics()
-            }
+    func review(_ trash: Bool) {
+        guard let scan = extraCleanup, !busy else { return }
+        markedPaths.removeAll()
+        deleteConfirmed = false
+        reviewedFiles = ReviewList(trash: trash, files: trash ? scan.trashFiles : scan.oldLogFiles)
+    }
+    func deleteReviewed(_ review: ReviewList) {
+        guard !busy, reviewedFiles?.id == review.id else { return }
+        let files = review.files.filter { markedPaths.contains($0.id) }
+        guard !files.isEmpty else { return }
+        reviewedFiles = nil
+        markedPaths = []
+        performClean {
+            let root = review.trash ? ExtraCleaner.trashRoot : ExtraCleaner.logsRoot
+            return SafeFiles.clean([(root, files)], kind: review.trash ? .trash : .logs)
         }
     }
-
     func cleanSelectedDevCaches() {
-        let targets = Array(selectedDevCachePaths)
-        guard !targets.isEmpty, !isRunning else { return }
-        isRunning = true
-        maintenanceQueue.async {
-            let res = ExtraCleaner.cleanDevCacheDirs(targets)
-            let refreshed = ExtraCleaner.scanAll(olderThanDays: 14)
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.extraCleanup = refreshed
-                self.selectedDevCachePaths = Set(refreshed.devCaches.map(\.path))
-                self.actionResult = "开发缓存清理完成：处理 \(res.cleanedBundleCount) 项，释放 \(Format.bytes(res.reclaimedBytes))"
-                self.actionResultIsWarning = (res.failed > 0 && res.removed == 0)
-                self.refreshMetrics()
-            }
-        }
+        guard let s = extraCleanup else { return }
+        let targets = s.devCaches.filter { selectedDevCachePaths.contains($0.path) }
+        performClean { ExtraCleaner.cleanDev(targets) }
     }
-
-    func emptyTrash() {
-        guard !isRunning else { return }
-        isRunning = true
-        maintenanceQueue.async {
-            let res = ExtraCleaner.emptyTrash()
-            let refreshed = ExtraCleaner.scanAll(olderThanDays: 14)
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.extraCleanup = refreshed
-                self.actionResult = "废纸篓已清理：删除 \(res.removed) 项，释放 \(Format.bytes(res.reclaimedBytes))"
-                self.actionResultIsWarning = (res.failed > 0 && res.removed == 0)
-                self.refreshMetrics()
-            }
-        }
-    }
-
-    // MARK: 单项维护与卡死急救动作
-
-    func restartCacheServices() {
-        guard !isRunning else { return }
-        isRunning = true
-        status = "正在重启缓存服务…"
-        detail = "仅重启当前用户的偏好与文件列表服务，系统会自动恢复"
-        maintenanceQueue.async {
-            let result = Maintenance.restartCacheServices()
-            Logger.shared.log("缓存服务：\(result)")
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.status = "缓存服务已处理"
-                self.detail = result
-                self.actionResult = result
-                self.actionResultIsWarning = false
-                self.refreshMetrics()
-            }
-        }
-    }
-
-    func refreshDesktop() {
-        guard !isRunning else { return }
-        isRunning = true
-        maintenanceQueue.async {
-            let result = Maintenance.refreshDesktop()
-            Logger.shared.log("刷新桌面：\(result)")
-            DispatchQueue.main.async {
-                self.isRunning = false
-                self.actionResult = result
-                self.actionResultIsWarning = false
-            }
-        }
-    }
-
+    func restartCacheServices() { pendingQuickAction = .cache }
+    func refreshDesktop() { pendingQuickAction = .desktop }
     func runQuickAction(_ action: SystemQuickAction) {
-        guard !isRunning else { return }
-        pendingQuickAction = nil
+        guard !busy else { return }
         isRunning = true
-        let snapshotProcesses = snapshot.allProcesses
+        result("正在处理 · \(action.title)", true)
         maintenanceQueue.async {
-            let res = Maintenance.runSystemQuickAction(action.kind, allProcesses: snapshotProcesses)
-            Logger.shared.log("卡死急救 [\(action.title)]：\(res.text)")
-            Thread.sleep(forTimeInterval: 0.6)
+            let res = Maintenance.runAction(action.kind)
+            Logger.shared.log("\(action.title) · \(res.text)")
             DispatchQueue.main.async {
+                self.result(res.text, res.ok)
                 self.isRunning = false
-                self.actionResult = res.text
-                self.actionResultIsWarning = !res.ok
                 self.refreshMetrics(forceProcesses: true)
             }
         }
     }
-
     func exportDiagnosticReport() {
         let snap = snapshot
         let prof = profile
@@ -572,11 +683,14 @@ final class Optimizer: ObservableObject {
     }
 
     func toggleLaunchAgent(_ item: LaunchAgentItem) {
+        guard !isLoadingLaunchAgents else { return }
+        isLoadingLaunchAgents = true
         let targetState = !item.isEnabled
         slowQueue.async {
             let res = LaunchAgentControl.setEnabled(item, enabled: targetState)
             let updated = SystemProbe.scanUserLaunchAgents()
             DispatchQueue.main.async {
+                self.isLoadingLaunchAgents = false
                 self.launchAgents = updated
                 self.actionResult = res.text
                 self.actionResultIsWarning = !res.ok
@@ -584,157 +698,64 @@ final class Optimizer: ObservableObject {
         }
     }
 
-    // MARK: 结束进程 / 进程树 / 交互式释放内存
-
-    /// 安全候选：仅当前用户的常规应用或后台进程（绝对排除系统、输入法与 Apple XPC）。
     var memoryReleaseCandidates: [ProcessItem] {
-        let threshold: Int64 = 150 * 1024 * 1024
-        return Array(snapshot.memoryProcesses.filter {
-            $0.isSafeReleaseCandidate && $0.memoryBytes >= threshold
-        }.prefix(12))
+        snapshot.allProcesses.filter {
+            $0.isSafeReleaseCandidate && $0.canTerminate && $0.memoryBytes >= 150 * 1024 * 1024
+        }.sorted { $0.memoryBytes > $1.memoryBytes }
     }
-
     func prepareMemoryReleaseSheet() {
-        let candidates = memoryReleaseCandidates
-        guard !candidates.isEmpty else { return }
-        let defaults = candidates.filter { $0.pid != lastExternalAppPID }.map(\.pid)
-        selectedMemoryReleasePIDs = Set(defaults)
-        showMemoryReleaseSheet = true
+        guard !busy else { return }
+        refreshMetrics(forceProcesses: true) { _ in
+            guard !self.busy else { return }
+            self.memoryList = self.memoryReleaseCandidates
+            self.selectedMemoryReleasePIDs = []
+            if self.memoryList.isEmpty {
+                self.result("没有占用超过 150 MB 的可选普通应用。", true)
+            } else {
+                self.showMemoryReleaseSheet = true
+            }
+        }
     }
-
     var selectedMemoryReleaseTotalBytes: Int64 {
-        memoryReleaseCandidates
-            .filter { selectedMemoryReleasePIDs.contains($0.pid) }
-            .reduce(0) { $0 + $1.memoryBytes }
+        memoryList.filter { selectedMemoryReleasePIDs.contains($0.pid) }.reduce(0) { $0 + $1.memoryBytes }
     }
-
-    func terminate(_ process: ProcessItem, force: Bool = false, includeTree: Bool = false) {
-        guard process.canTerminate else { return }
+    func terminateSelectedMemoryHogs() {
+        let targets = memoryList.filter {
+            selectedMemoryReleasePIDs.contains($0.pid) && $0.kind == .app && $0.isSafeReleaseCandidate
+        }
+        showMemoryReleaseSheet = false
+        selectedMemoryReleasePIDs = []
+        exit(targets, force: false, tree: false)
+    }
+    func terminate(_ process: ProcessItem, force: Bool, includeTree: Bool) {
+        let targets = exitPlan
+        guard targets.last == process else { return }
         pendingTerminateProcess = nil
         pendingForceTerminate = false
         pendingTerminateTree = false
-        if inspectedProcess?.pid == process.pid {
-            inspectedProcess = nil
-        }
-
-        let allProcs = snapshot.allProcesses
-        maintenanceQueue.async {
-            let beforeMem = SystemProbe.memorySummary()
-
-            let result: (text: String, ok: Bool)
-            if includeTree {
-                let treeRes = Maintenance.terminateProcessTree(root: process, allProcesses: allProcs, force: force)
-                result = (treeRes.text, treeRes.ok)
-            } else if process.terminatePolicy == .privilegedSystem {
-                result = Maintenance.terminatePrivileged(pid: process.pid, force: force)
-            } else {
-                result = Maintenance.terminate(
-                    pid: process.pid,
-                    isRegularApp: process.kind == .app,
-                    force: force
-                )
-            }
-
-            Logger.shared.log("\(includeTree ? "结束进程树" : (force ? "强制结束" : "结束")) \(process.displayName) (PID \(process.pid), 策略 \(process.terminatePolicy.rawValue))：\(result.text)")
-
-            Thread.sleep(forTimeInterval: includeTree ? 0.9 : 0.6)
-            let stillAlive = Maintenance.isProcessAlive(pid: process.pid)
-            let afterMem = SystemProbe.memorySummary()
-            let compressedDelta = max(0, beforeMem.compressedGB - afterMem.compressedGB)
-            let memNote = compressedDelta >= 0.05
-                ? String(format: "，压缩内存释放 %.2f GB", compressedDelta)
-                : ""
-
-            DispatchQueue.main.async {
-                if !stillAlive {
-                    if process.terminatePolicy == .restartableSystem || process.terminatePolicy == .privilegedSystem {
-                        self.actionResult = "系统组件 \(process.displayName) 已结束并触发自动恢复（原占用 \(process.memoryText)\(memNote)）"
-                    } else {
-                        self.actionResult = "\(process.displayName) 已退出（释放约 \(process.memoryText)\(memNote)）"
-                    }
-                    self.actionResultIsWarning = false
-                } else if result.ok {
-                    if process.terminatePolicy == .restartableSystem || process.terminatePolicy == .privilegedSystem {
-                        self.actionResult = "\(process.displayName) 已触发重启恢复（当前已由系统重新拉起）"
-                        self.actionResultIsWarning = false
-                    } else {
-                        self.actionResult = "\(process.displayName)：\(result.text)，但进程尚未退出（可能有未保存弹窗或处于内核 U 状态）"
-                        self.actionResultIsWarning = true
-                    }
-                } else {
-                    self.actionResult = "\(process.displayName)：\(result.text)"
-                    self.actionResultIsWarning = true
-                }
-                self.refreshMetrics(forceProcesses: true)
-            }
-        }
+        exit(targets, force: force, tree: includeTree, escalate: false)
     }
-
-    /// 批量结束用户勾选的高内存进程，并核验实际退出数量与压缩内存变化。
-    func terminateSelectedMemoryHogs() {
-        let targets = memoryReleaseCandidates.filter { selectedMemoryReleasePIDs.contains($0.pid) }
-        guard !targets.isEmpty, !isRunning else { return }
-
-        showMemoryReleaseSheet = false
+    private func exit(_ targets: [ProcessItem], force: Bool, tree: Bool, escalate: Bool = false) {
+        guard !targets.isEmpty, !busy else { return }
         isRunning = true
-        status = "正在释放所选进程内存…"
-        detail = "向已勾选的 \(targets.count) 个进程发送退出指令，并核验退出状态"
-
+        actionResult = "正在确认进程身份与退出状态…"
         maintenanceQueue.async {
-            let beforeMem = SystemProbe.memorySummary()
-
-            for item in targets {
-                let res = Maintenance.terminate(
-                    pid: item.pid,
-                    isRegularApp: item.kind == .app,
-                    force: false
-                )
-                Logger.shared.log("释放内存：\(item.displayName) (PID \(item.pid), \(item.memoryText))：\(res.text)")
-            }
-
-            Thread.sleep(forTimeInterval: 0.8)
-
-            var exitedCount = 0
-            var stillAliveNames: [String] = []
-            var actualFreed: Int64 = 0
-
-            for item in targets {
-                if !Maintenance.isProcessAlive(pid: item.pid) {
-                    exitedCount += 1
-                    actualFreed += item.memoryBytes
-                } else {
-                    stillAliveNames.append(item.displayName)
-                }
-            }
-
-            let afterMem = SystemProbe.memorySummary()
-            let compressedDelta = max(0, beforeMem.compressedGB - afterMem.compressedGB)
-            let compNote = compressedDelta >= 0.05
-                ? String(format: "，压缩内存减少 %.2f GB", compressedDelta)
-                : ""
-
-            Logger.shared.log("释放内存核验：实际退出 \(exitedCount)/\(targets.count)，释放约 \(Format.bytes(actualFreed))\(compNote)，未退出：\(stillAliveNames.joined(separator: "、"))")
-
+            let res = Maintenance.requestExit(targets, force: force, tree: tree, escalate: escalate)
+            Logger.shared.log("退出请求 · \(res.text)")
             DispatchQueue.main.async {
                 self.isRunning = false
-                self.selectedMemoryReleasePIDs.removeAll()
-                self.status = "内存释放完成"
-                if stillAliveNames.isEmpty {
-                    self.detail = "已成功退出全部 \(exitedCount) 个所选进程"
-                    self.actionResult = "已退出 \(exitedCount) 个进程，释放约 \(Format.bytes(actualFreed))\(compNote)"
-                    self.actionResultIsWarning = false
-                } else {
-                    self.detail = "已退出 \(exitedCount)/\(targets.count) 个；未退出：\(stillAliveNames.joined(separator: "、"))（可能有未保存内容或忽略退出信号）"
-                    self.actionResult = "实际退出 \(exitedCount)/\(targets.count) 个，释放约 \(Format.bytes(actualFreed))\(compNote)"
-                    self.actionResultIsWarning = (exitedCount == 0)
-                }
+                self.result(res.text, res.ok)
                 self.refreshMetrics(forceProcesses: true)
             }
         }
     }
-
     func showLog() {
-        NSWorkspace.shared.open(Logger.shared.fileURL)
+        let file = Logger.shared.fileURL
+        guard FileManager.default.fileExists(atPath: file.path) else {
+            result("暂无记录。完成一次体检后即可查看。", true)
+            return
+        }
+        NSWorkspace.shared.open(file)
     }
 
     func revealExecutable(_ process: ProcessItem) {

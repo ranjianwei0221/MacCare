@@ -1,341 +1,146 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var optimizer: Optimizer
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Picker("", selection: $optimizer.selectedTab) {
-                Text("概览").tag(0)
-                Text(optimizer.snapshot.freezeSuspects.isEmpty ? "卡死急救" : "卡死急救 (\(optimizer.snapshot.freezeSuspects.count))").tag(1)
-                Text("进程管理").tag(2)
-                Text("清理与优化").tag(3)
-                Text("系统与自启").tag(4)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-
-            Group {
-                switch optimizer.selectedTab {
-                case 1: FreezeRescueView(optimizer: optimizer)
-                case 2: ProcessManagerView(optimizer: optimizer)
-                case 3: ScrollView { OptimizationView(optimizer: optimizer).padding(.trailing, 4) }
-                case 4: ScrollView { SoftwareView(optimizer: optimizer).padding(.trailing, 4) }
-                default: ScrollView { OverviewView(optimizer: optimizer).padding(.trailing, 4) }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        }
-        .padding(20)
-        .frame(minWidth: 680, idealWidth: 740, minHeight: 580, idealHeight: 640)
-        .onAppear {
-            optimizer.start()
-            optimizer.handleMainWindowVisibilityChanged(true)
-        }
-        .onDisappear {
-            optimizer.handleMainWindowVisibilityChanged(false)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            optimizer.handleAppBecameActive()
-        }
-        .sheet(isPresented: $optimizer.showMemoryReleaseSheet) {
-            MemoryReleaseSheet(optimizer: optimizer)
-        }
-        .sheet(isPresented: $optimizer.showCacheCleanSheet) {
-            CacheCleanSheet(optimizer: optimizer)
-        }
-        .sheet(item: $optimizer.inspectedProcess) { process in
-            ProcessInspectorSheet(process: process, optimizer: optimizer)
-        }
-        .alert(
-            terminateAlertTitle,
-            isPresented: Binding(
-                get: { optimizer.pendingTerminateProcess != nil },
-                set: { if !$0 { optimizer.pendingTerminateProcess = nil } }
-            ),
-            presenting: optimizer.pendingTerminateProcess
-        ) { process in
-            Button(terminateButtonTitle(for: process), role: .destructive) {
-                optimizer.terminate(
-                    process,
-                    force: optimizer.pendingForceTerminate,
-                    includeTree: optimizer.pendingTerminateTree
-                )
-            }
-            Button("取消", role: .cancel) {
-                optimizer.pendingTerminateProcess = nil
-                optimizer.pendingTerminateTree = false
-            }
-        } message: { process in
-            Text(terminateAlertMessage(for: process))
-        }
-        .alert(
-            "需要管理员权限重启组件",
-            isPresented: Binding(
-                get: { optimizer.pendingQuickAction != nil },
-                set: { if !$0 { optimizer.pendingQuickAction = nil } }
-            ),
-            presenting: optimizer.pendingQuickAction
-        ) { action in
-            Button("继续并授权", role: .destructive) {
-                optimizer.runQuickAction(action)
-            }
-            Button("取消", role: .cancel) {
-                optimizer.pendingQuickAction = nil
-            }
-        } message: { action in
-            Text("「\(action.title)」需要 macOS 管理员验证。重启后系统会自动重新加载该服务。")
-        }
-    }
-
-    private var terminateAlertTitle: String {
-        if optimizer.pendingTerminateTree { return "强制结束整个进程树？" }
-        if optimizer.pendingForceTerminate { return "强制结束进程？" }
-        return "退出进程？"
-    }
-
-    private func terminateButtonTitle(for process: ProcessItem) -> String {
-        if optimizer.pendingTerminateTree { return "结束进程树" }
-        if process.terminatePolicy == .privilegedSystem { return "管理员授权强杀" }
-        return optimizer.pendingForceTerminate ? "强制结束" : "退出"
-    }
-
-    private func terminateAlertMessage(for process: ProcessItem) -> String {
-        var base: String
-        if optimizer.pendingTerminateTree {
-            base = "将向 \(process.displayName)（PID \(process.pid)）及其所有子进程发送强制终止信号。"
-        } else {
-            base = "将向 \(process.displayName)（PID \(process.pid)，占用 \(process.memoryText)）发送\(optimizer.pendingForceTerminate ? " SIGKILL 强制结束" : "退出")指令。"
-        }
-
-        if process.isSessionDestructive {
-            base += "\n\n【高危警告】这是图形会话关键进程，结束它会立即注销当前桌面会话并关闭所有未保存窗口！"
-        } else if process.terminatePolicy == .privilegedSystem {
-            base += "\n\n这是高权限系统进程，继续将弹出 macOS Touch ID / 管理员密码验证。"
-        } else if process.terminatePolicy == .restartableSystem {
-            base += "\n\n这是系统组件或输入法进程，强制结束后 macOS 通常会自动重启恢复，但当前未保存状态会丢失。"
-        } else {
-            base += "未保存的数据将立即丢失。"
-        }
-        return base
-    }
-}
-
-// MARK: - 概览
-
-struct OverviewView: View {
-    @ObservedObject var optimizer: Optimizer
-
-    private var cpuText: String {
-        guard let cpu = optimizer.snapshot.cpu else { return "读取中…" }
-        return String(format: "%.1f%%", cpu)
-    }
-
-    private var memoryText: String {
-        let s = optimizer.snapshot
-        return String(format: "%.1f / %.0f GB", s.memoryUsedGB, s.memoryTotalGB)
-    }
-
-    private var memorySubtitle: String {
-        let s = optimizer.snapshot
-        let base = String(format: "应用 %.1f · 联动 %.1f · 压缩 %.1f GB", s.memoryAppGB, s.memoryWiredGB, s.memoryCompressedGB)
-        if s.swapUsedBytes >= 64 * 1_048_576 {
-            return "\(base) · 交换 \(Format.bytes(s.swapUsedBytes))"
-        }
-        return base
-    }
-
-    private var diskText: String {
-        let free = optimizer.snapshot.diskFreeGB
-        guard free >= 0 else { return "未知" }
-        if optimizer.snapshot.diskTotalGB > 0 {
-            return String(format: "%.0f / %.0f GB", free, optimizer.snapshot.diskTotalGB)
-        }
-        return String(format: "%.0f GB", free)
-    }
-
-    private var pressureColor: Color {
-        switch optimizer.snapshot.memoryPressure {
-        case .normal: return .green
-        case .warning: return .orange
-        case .critical: return .red
-        }
-    }
-
-    private var showFreezeBanner: Bool {
-        optimizer.snapshot.loadInfo.isOverloaded || !optimizer.snapshot.freezeSuspects.isEmpty
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            PageHeader(optimizer: optimizer)
-
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("设备健康度").font(.caption).foregroundStyle(.secondary)
-                    Text("\(optimizer.health.score) 分 · \(optimizer.health.label)")
-                        .font(.title3.weight(.bold))
-                }
-                Spacer()
-                Gauge(value: Double(optimizer.health.score), in: 0...100) {
-                    EmptyView()
-                } currentValueLabel: {
-                    Text("\(optimizer.health.score)").font(.caption.weight(.bold))
-                }
-                .gaugeStyle(.accessoryCircularCapacity)
-                .tint(optimizer.health.isCritical ? .red : (optimizer.health.score >= 80 ? .green : .orange))
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity)
-            .background(.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-
-            if showFreezeBanner {
-                HStack(spacing: 10) {
-                    Image(systemName: "bolt.heart.fill")
-                        .font(.title3)
-                        .foregroundStyle(.red)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("检测到系统高负载或疑似卡死进程")
-                            .font(.subheadline.weight(.semibold))
-                        Text("发现 \(optimizer.snapshot.freezeSuspects.count) 个异常进程，负载 \(String(format: "%.2f", optimizer.snapshot.loadInfo.load1)) / \(optimizer.snapshot.loadInfo.logicalCores) 核")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("进入卡死急救") {
-                        optimizer.selectedTab = 1
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(.red)
-                }
-                .padding(12)
-                .background(.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-            }
-
-            HStack(spacing: 12) {
-                MetricCard(title: "CPU 使用率", value: cpuText, icon: "cpu")
-                MetricCard(title: "内存已用", value: memoryText, icon: "memorychip")
-                MetricCard(title: "磁盘可用", value: diskText, icon: "internaldrive")
-            }
-
-            Text(memorySubtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 4)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Label("智能建议", systemImage: "lightbulb.fill")
-                    .font(.headline).foregroundStyle(.orange)
-                Text(optimizer.health.recommendation).font(.callout)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("高占用进程").font(.headline)
-                    Spacer()
-                    Text("按 CPU 排序 · 共 \(optimizer.snapshot.totalProcessCount) 个进程")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if optimizer.snapshot.processes.isEmpty {
-                    Text("进程列表暂不可用（当前环境限制了 ps 命令）")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(optimizer.snapshot.processes.prefix(5))) { process in
-                        HStack(spacing: 8) {
-                            ProcessIconView(pid: process.pid, size: 16)
-                            Text(process.displayName).lineLimit(1)
-                            Spacer()
-                            Text(process.memoryText)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                                .frame(width: 68, alignment: .trailing)
-                            Text(process.cpuText)
-                                .monospacedDigit()
-                                .foregroundStyle(process.isHighCPU ? .orange : .secondary)
-                                .frame(width: 52, alignment: .trailing)
+        HStack(spacing: 0) {
+            NavigationPanel(optimizer: optimizer)
+            Divider()
+            VStack(alignment: .leading, spacing: 12) {
+                PageHeader(optimizer: optimizer)
+                if !optimizer.actionResult.isEmpty {
+                    HStack {
+                        Image(
+                            systemName: optimizer.actionResultIsWarning
+                                ? "exclamationmark.triangle.fill" : "info.circle.fill"
+                        )
+                        .foregroundStyle(optimizer.actionResultIsWarning ? .orange : .blue)
+                        Text(optimizer.actionResult).font(.callout).lineLimit(3)
+                        Spacer()
+                        Button {
+                            optimizer.actionResult = ""
+                        } label: {
+                            Image(systemName: "xmark")
                         }
-                        .font(.caption)
+                        .buttonStyle(.plain).foregroundStyle(.secondary).help("关闭提示")
+                    }.padding(9).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 9))
+                }
+                Group {
+                    switch optimizer.selectedTab {
+                    case 1: FreezeRescueView(optimizer: optimizer)
+                    case 2: ProcessManagerView(optimizer: optimizer)
+                    case 3: ScrollView { OptimizationView(optimizer: optimizer).padding(.trailing, 4) }
+                    case 4: ScrollView { SoftwareView(optimizer: optimizer).padding(.trailing, 4) }
+                    default: ScrollView { OverviewView(optimizer: optimizer).padding(.trailing, 4) }
                     }
-                }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            }.padding(20)
+        }.frame(minWidth: 900, minHeight: 590)
+            .onAppear {
+                optimizer.start()
+                optimizer.handleMainWindowVisibilityChanged(true)
             }
-            .padding(14)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
-
-            HStack(spacing: 12) {
-                HStack {
-                    Image(systemName: "waveform.path.ecg").frame(width: 20).foregroundStyle(pressureColor)
-                    Text("内存压力").foregroundStyle(.secondary)
-                    Spacer()
-                    Text(optimizer.snapshot.memoryPressure.label)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(pressureColor)
-                }
-                .padding(10)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-
-                HStack {
-                    Image(systemName: "speedometer").frame(width: 20)
-                        .foregroundStyle(optimizer.snapshot.loadInfo.isOverloaded ? .orange : .blue)
-                    Text("负载 / 温控").foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(String(format: "%.1f", optimizer.snapshot.loadInfo.load1))/\(optimizer.snapshot.loadInfo.logicalCores) · \(optimizer.snapshot.loadInfo.thermalLabel)")
-                        .fontWeight(.medium)
-                }
-                .padding(10)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            .onDisappear { optimizer.handleMainWindowVisibilityChanged(false) }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                optimizer.handleAppBecameActive()
             }
-            .font(.callout)
-
-            HStack(spacing: 12) {
-                HStack {
-                    Image(systemName: "clock").frame(width: 20).foregroundStyle(.blue)
-                    Text("运行时间").foregroundStyle(.secondary)
-                    Spacer()
-                    Text(Format.uptime(optimizer.snapshot.uptimeSeconds)).fontWeight(.medium)
-                }
-                .padding(10)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-
-                HStack {
-                    Image(systemName: "cpu").frame(width: 20).foregroundStyle(.blue)
-                    Text("芯片 / 系统").foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(optimizer.profile.chip) · \(optimizer.profile.osVersion)")
-                        .fontWeight(.medium).lineLimit(1)
-                }
-                .padding(10)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            .sheet(item: $optimizer.reviewedFiles) { review in FileReview(optimizer: optimizer, review: review) }
+            .sheet(isPresented: $optimizer.showMemoryReleaseSheet) { MemoryReleaseSheet(optimizer: optimizer) }
+            .sheet(isPresented: $optimizer.showCacheCleanSheet) { CacheCleanSheet(optimizer: optimizer) }
+            .sheet(item: $optimizer.inspectedProcess) { process in
+                ProcessInspectorSheet(process: process, optimizer: optimizer)
             }
-            .font(.callout)
-
-            HStack {
-                Text("更新于 \(Format.time(optimizer.snapshot.sampledAt)) · 采集耗时 \(Int(optimizer.snapshot.collectDuration * 1000)) ms")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Toggle("自动刷新", isOn: $optimizer.autoRefresh)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .font(.caption)
+            .sheet(item: $optimizer.pendingTerminateProcess) { process in
+                ExitReview(process: process, optimizer: optimizer)
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 4)
+            .alert(
+                "确认维护操作",
+                isPresented: Binding(
+                    get: { optimizer.pendingQuickAction != nil }, set: { if !$0 { optimizer.pendingQuickAction = nil } }
+                ), presenting: optimizer.pendingQuickAction
+            ) { action in
+                Button("继续", role: .destructive) { optimizer.runQuickAction(action) }
+                Button("取消", role: .cancel) {}
+            } message: { action in
+                Text(
+                    action.title + " · " + action.subtitle + (action.requiresAdmin ? "\n需要管理员验证。" : "")
+                        + (action.kind == .dns ? "" : "\n操作可能中断当前任务，请先保存工作。"))
+            }
     }
 }
 
-// MARK: - 系统与自启
-
+struct ExitReview: View {
+    let process: ProcessItem
+    @ObservedObject var optimizer: Optimizer
+    var body: some View {
+        let targets = optimizer.exitPlan
+        let gate = optimizer.pendingTerminateTree ? Maintenance.allowedForTree : Maintenance.allowed
+        let valid = !targets.isEmpty && targets.allSatisfy(gate)
+        let force = optimizer.pendingForceTerminate
+        let needsAdmin = targets.contains(where: \.requiresAdminToTerminate)
+        let hasRestartable = targets.contains(where: { $0.terminatePolicy == .restartableSystem })
+        let confirmTitle =
+            needsAdmin
+            ? (force ? "管理员强制结束" : "管理员结束")
+            : (force ? "强制结束" : "退出")
+        VStack(alignment: .leading, spacing: 13) {
+            Text(
+                optimizer.pendingTerminateTree
+                    ? "确认结束进程树"
+                    : (needsAdmin ? (force ? "确认管理员强制结束" : "确认管理员结束") : (force ? "确认强制结束" : "确认退出"))
+            )
+            .font(.title3.bold())
+            Text("本次涉及 \(targets.count) 个进程。执行前将再次检查身份。").foregroundStyle(.secondary)
+            List(targets) { p in
+                HStack(spacing: 6) {
+                    Text(p.displayName).lineLimit(1)
+                    PolicyBadge(policy: p.terminatePolicy)
+                    if p.isUninterruptible {
+                        Text("U 不可中断")
+                            .font(.caption2)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(.orange.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
+                    Spacer()
+                    if !gate(p) { Text("受保护").foregroundStyle(.orange).font(.caption) }
+                    Text("PID \(String(p.pid))").foregroundStyle(.secondary).monospacedDigit()
+                }
+            }.frame(height: min(240, CGFloat(targets.count * 30 + 22)))
+            if !optimizer.pendingTerminateTree {
+                Toggle("强制结束 (SIGKILL) — 适用于卡死无响应进程", isOn: $optimizer.pendingForceTerminate)
+                    .font(.callout)
+            }
+            if !valid {
+                Text("清单包含受保护或无法验证的进程，已禁止执行。").foregroundStyle(.orange).font(.caption)
+            } else if needsAdmin {
+                Text("将请求管理员授权（触控 ID 或密码）以结束系统级高权限进程。受 SIP 保护的进程可能无法直接终止。")
+                    .foregroundStyle(.orange).font(.caption)
+            } else if hasRestartable {
+                Text("系统组件结束后通常会由 macOS 自动重建。\(force ? "强制结束可能导致未保存状态丢失。" : "")")
+                    .foregroundStyle(.secondary).font(.caption)
+            } else {
+                Text(force ? "强制结束可能导致未保存的更改丢失。" : "将请求正常退出。请先保存工作。")
+                    .foregroundStyle(force ? Color.orange : Color.secondary).font(.caption)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { optimizer.pendingTerminateProcess = nil }.keyboardShortcut(.cancelAction)
+                Button(confirmTitle, role: .destructive) {
+                    optimizer.terminate(process, force: force, includeTree: optimizer.pendingTerminateTree)
+                }.disabled(!valid || optimizer.busy)
+            }
+        }.padding(20).frame(width: 500)
+    }
+}
 struct SoftwareView: View {
     @ObservedObject var optimizer: Optimizer
     @AppStorage("enableMenuBarGuardian") private var enableMenuBarGuardian = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            PageHeader(optimizer: optimizer)
+
             Text("系统档案与开机自启").font(.title3.weight(.semibold))
 
             VStack(alignment: .leading, spacing: 10) {
@@ -362,7 +167,7 @@ struct SoftwareView: View {
                 Button("重新读取设备信息") { optimizer.refreshProfile() }
                     .buttonStyle(.bordered)
                 Spacer()
-                Toggle("菜单栏常驻极速急救", isOn: $enableMenuBarGuardian)
+                Toggle("菜单栏监测与提醒", isOn: $enableMenuBarGuardian)
                     .toggleStyle(.switch)
                     .controlSize(.small)
             }
@@ -424,7 +229,7 @@ struct SoftwareView: View {
                                 .controlSize(.small)
 
                                 Button(item.isEnabled ? "停用" : "启用") {
-                                    optimizer.toggleLaunchAgent(item)
+                                    optimizer.pendingAgent = item
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -439,17 +244,20 @@ struct SoftwareView: View {
             .padding(14)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
 
-            if !optimizer.actionResult.isEmpty {
-                Label(
-                    optimizer.actionResult,
-                    systemImage: optimizer.actionResultIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(optimizer.actionResultIsWarning ? .orange : .green)
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 4)
+        .alert(
+            "确认更改自启设置",
+            isPresented: Binding(
+                get: { optimizer.pendingAgent != nil }, set: { if !$0 { optimizer.pendingAgent = nil } }),
+            presenting: optimizer.pendingAgent
+        ) { item in
+            Button(item.isEnabled ? "停用" : "启用") { optimizer.toggleLaunchAgent(item) }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text(item.label + (item.isEnabled ? " 将被停用，正在运行的服务可能停止。配置文件会保留。" : " 将被启用并尝试立即加载。"))
+        }
         .onAppear {
             if optimizer.launchAgents.isEmpty {
                 optimizer.refreshLaunchAgents()
@@ -465,7 +273,6 @@ struct OptimizationView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            PageHeader(optimizer: optimizer)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(optimizer.status).font(.headline)
@@ -473,6 +280,19 @@ struct OptimizationView: View {
                 Text(optimizer.detail).font(.caption).foregroundStyle(.secondary).lineLimit(3)
 
                 if !optimizer.lastCheckSteps.isEmpty {
+                    if !optimizer.busy {
+                        HStack {
+                            if let scan = optimizer.cacheScan, !scan.isEmpty {
+                                Button("选择过期缓存…") { optimizer.prepareCacheCleanSheet() }
+                            }
+                            if optimizer.snapshot.memoryPressure != .normal {
+                                Button("选择退出应用…") { optimizer.prepareMemoryReleaseSheet() }
+                            }
+                            if !optimizer.snapshot.freezeSuspects.isEmpty || optimizer.snapshot.sustainedLoad {
+                                Button("查看卡顿诊断") { optimizer.selectedTab = 1 }
+                            }
+                        }.controlSize(.small)
+                    }
                     Divider().padding(.vertical, 2)
                     ForEach(optimizer.lastCheckSteps) { step in
                         HStack(alignment: .top, spacing: 8) {
@@ -491,40 +311,160 @@ struct OptimizationView: View {
             .padding(14)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
 
-            Button {
-                optimizer.optimize()
-            } label: {
-                Label(optimizer.isRunning ? "正在处理…" : "一键检查与优化", systemImage: "wand.and.stars")
-                    .frame(maxWidth: .infinity).padding(.vertical, 7)
+            HStack(spacing: 12) {
+                Button {
+                    optimizer.smartOptimize()
+                } label: {
+                    Label(optimizer.isRunning ? "正在优化…" : "智能优化", systemImage: "bolt.shield.fill")
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(optimizer.busy)
+                .help("双次核验采样，自动结束卡死/异常进程，刷新 DNS 并扫描过期缓存")
+
+                Button {
+                    optimizer.optimize()
+                } label: {
+                    Label("一键安全体检", systemImage: "checkmark.shield")
+                        .frame(maxWidth: .infinity).padding(.vertical, 7)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(optimizer.busy)
+                .help("只读体检，不自动结束进程或修改系统设置")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(optimizer.isRunning || optimizer.isScanningCaches)
+
+            if let report = optimizer.smartReport {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("智能优化报告", systemImage: "bolt.shield.fill")
+                            .font(.headline)
+                            .foregroundStyle(.blue)
+                        Spacer()
+                        Text("健康分 \(report.beforeHealthScore) → \(report.afterHealthScore)")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(.blue.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.blue)
+                        Text("内存压力 \(report.beforeMemoryPressure.label) → \(report.afterMemoryPressure.label)")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(.quaternary.opacity(0.8), in: Capsule())
+                    }
+
+                    if !report.handledProcesses.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("已处理异常进程 (\(report.handledProcesses.count))")
+                                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            ForEach(report.handledProcesses) { item in
+                                HStack(spacing: 8) {
+                                    Image(systemName: item.succeeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(item.succeeded ? .green : .orange)
+                                        .font(.caption)
+                                    ProcessIconView(pid: item.process.pid, size: 18)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("\(item.process.displayName) (PID \(item.process.pid))")
+                                            .font(.caption.weight(.medium)).lineLimit(1)
+                                        Text(item.reason).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(item.method)
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background((item.succeeded ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                                        .foregroundStyle(item.succeeded ? .green : .orange)
+                                }
+                            }
+                        }
+                    }
+
+                    if !report.pendingPrivilegedProcesses.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label(
+                                "发现 \(report.pendingPrivilegedProcesses.count) 个需管理员授权的高权限卡死系统进程",
+                                systemImage: "lock.shield.fill"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            ForEach(report.pendingPrivilegedProcesses) { candidate in
+                                HStack(spacing: 8) {
+                                    PolicyBadge(policy: candidate.process.terminatePolicy)
+                                    Text("\(candidate.process.displayName) (PID \(candidate.process.pid))")
+                                        .font(.caption.weight(.medium)).lineLimit(1)
+                                    Text(candidate.reason).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    Spacer()
+                                }
+                            }
+                            Button {
+                                optimizer.terminateSmartPrivileged()
+                            } label: {
+                                Label(
+                                    "管理员强制结束全部异常系统进程 (\(report.pendingPrivilegedProcesses.count))",
+                                    systemImage: "key.fill"
+                                )
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(optimizer.busy)
+                        }
+                        .padding(10)
+                        .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                    }
+
+                    if !report.zombieProcesses.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(
+                                "发现 \(report.zombieProcesses.count) 个僵尸进程（需等待父进程回收）",
+                                systemImage: "info.circle.fill"
+                            )
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            ForEach(report.zombieProcesses) { z in
+                                Text("• \(z.process.displayName) (PID \(z.process.pid)) · \(z.reason)")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(14)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+            }
 
             HStack(spacing: 12) {
-                Button { optimizer.restartCacheServices() } label: {
+                Button {
+                    optimizer.restartCacheServices()
+                } label: {
                     Label("重启缓存服务", systemImage: "arrow.triangle.2.circlepath")
                         .frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
-                .buttonStyle(.bordered).disabled(optimizer.isRunning)
+                .buttonStyle(.bordered).disabled(optimizer.busy)
 
-                Button { optimizer.refreshDesktop() } label: {
+                Button {
+                    optimizer.pendingQuickAction = .dns
+                } label: {
+                    Label("刷新 DNS", systemImage: "network").frame(maxWidth: .infinity).padding(.vertical, 6)
+                }.buttonStyle(.bordered).disabled(optimizer.busy)
+                Button {
+                    optimizer.refreshDesktop()
+                } label: {
                     Label("刷新桌面", systemImage: "macwindow")
                         .frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
-                .buttonStyle(.bordered).disabled(optimizer.isRunning)
+                .buttonStyle(.bordered).disabled(optimizer.busy)
 
                 Button {
                     optimizer.prepareMemoryReleaseSheet()
                 } label: {
-                    Label("释放内存", systemImage: "memorychip.fill")
+                    Label("选择退出应用", systemImage: "memorychip.fill")
                         .frame(maxWidth: .infinity).padding(.vertical, 6)
                 }
                 .buttonStyle(.bordered)
                 .tint(.orange)
-                .disabled(optimizer.isRunning || optimizer.memoryReleaseCandidates.isEmpty)
+                .disabled(optimizer.busy)
             }
-            Text("「释放内存」会弹出可勾选列表，自动排除系统服务与输入法，且默认取消勾选你刚才正在使用的应用。")
+            Text("仅列出占用 150 MB 及以上的普通应用，需手动选择。系统维护操作单独确认。")
                 .font(.caption).foregroundStyle(.secondary)
 
             // 过期缓存卡片
@@ -540,7 +480,7 @@ struct OptimizationView: View {
                     .pickerStyle(.menu)
                     .labelsHidden()
                     .frame(width: 90)
-                    .disabled(optimizer.isScanningCaches || optimizer.isRunning)
+                    .disabled(optimizer.busy)
 
                     Button {
                         optimizer.scanCaches()
@@ -549,12 +489,15 @@ struct OptimizationView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(optimizer.isScanningCaches || optimizer.isRunning)
+                    .disabled(optimizer.busy)
                 }
 
                 if let scan = optimizer.cacheScan {
-                    Text("发现 \(scan.bundles.count) 个目录共 \(scan.count) 项 \(scan.daysThreshold) 天前修改的普通文件，约 \(Format.bytes(scan.totalBytes))（已跳过 \(scan.skippedBundles.count) 个系统/办公关键目录）。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if scan.incomplete { Text("部分目录不可读或超过扫描上限，仅显示已确认的文件。").foregroundStyle(.orange).font(.caption) }
+                    Text(
+                        "发现 \(scan.bundles.count) 个目录共 \(scan.count) 项 \(scan.daysThreshold) 天前修改的普通文件，约 \(Format.bytes(scan.totalBytes))（已跳过 \(scan.skippedBundles.count) 个系统/办公关键目录）。"
+                    )
+                    .font(.caption).foregroundStyle(.secondary)
 
                     if !scan.bundles.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
@@ -586,7 +529,7 @@ struct OptimizationView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .tint(.orange)
-                        .disabled(scan.isEmpty || optimizer.isRunning)
+                        .disabled(scan.isEmpty || optimizer.busy)
 
                         Button {
                             optimizer.cacheScan = nil
@@ -597,7 +540,7 @@ struct OptimizationView: View {
                         .controlSize(.small)
                     }
                 } else {
-                    Text("扫描为只读操作。清理前可按应用目录查看体积并自由勾选；仅删除过期普通文件，保留目录、数据库与配置。")
+                    Text("扫描为只读操作。清理前可按应用目录查看体积并自由勾选；会跳过已变化的文件和常见数据库文件。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -616,20 +559,23 @@ struct OptimizationView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(optimizer.isScanningExtraCleanup || optimizer.isRunning)
+                    .disabled(optimizer.busy)
                 }
 
                 if let extra = optimizer.extraCleanup {
+                    if extra.incomplete { Text("扫描不完整，部分目录不可读或达到扫描上限。").foregroundStyle(.orange).font(.caption) }
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("14 天前旧日志 (~/Library/Logs)").font(.callout.weight(.medium))
-                                Text("\(extra.oldLogFiles.count) 个文件 · \(Format.bytes(extra.oldLogsBytes))（已保留 MacCare 日志）")
-                                    .font(.caption2).foregroundStyle(.secondary)
+                                Text(
+                                    "\(extra.oldLogFiles.count) 个文件 · \(Format.bytes(extra.oldLogsBytes))（已保留 MacCare 日志）"
+                                )
+                                .font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("清理旧日志") {
-                                optimizer.cleanOldLogs()
+                            Button("选择日志…") {
+                                optimizer.review(false)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -640,13 +586,14 @@ struct OptimizationView: View {
 
                         HStack {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("废纸篓 (~/.Trash)").font(.callout.weight(.medium))
+                                Text("废纸篓 · 仅顶层普通文件").font(.callout.weight(.medium))
                                 Text("\(extra.trashItemCount) 项 · \(Format.bytes(extra.trashBytes))")
                                     .font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("清倒废纸篓", role: .destructive) {
-                                optimizer.confirmEmptyTrash = true
+                            Button("在访达中查看") { NSWorkspace.shared.open(ExtraCleaner.trashRoot) }.controlSize(.small)
+                            Button("选择文件…") {
+                                optimizer.review(true)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -656,19 +603,25 @@ struct OptimizationView: View {
 
                         if !extra.devCaches.isEmpty {
                             Divider()
-                            Text("可重建开发缓存（仅清理内部缓存，不影响源代码）")
+                            Text("开发缓存 · 仅扫描 14 天前的文件")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             ForEach(extra.devCaches) { item in
                                 let selected = optimizer.selectedDevCachePaths.contains(item.path)
                                 HStack {
-                                    Toggle("", isOn: Binding(
-                                        get: { selected },
-                                        set: { on in
-                                            if on { optimizer.selectedDevCachePaths.insert(item.path) }
-                                            else { optimizer.selectedDevCachePaths.remove(item.path) }
-                                        }
-                                    ))
+                                    Toggle(
+                                        "",
+                                        isOn: Binding(
+                                            get: { selected },
+                                            set: { on in
+                                                if on {
+                                                    optimizer.selectedDevCachePaths.insert(item.path)
+                                                } else {
+                                                    optimizer.selectedDevCachePaths.remove(item.path)
+                                                }
+                                            }
+                                        )
+                                    )
                                     .labelsHidden()
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(item.title).font(.caption.weight(.medium))
@@ -698,35 +651,20 @@ struct OptimizationView: View {
             .padding(14)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
 
-            if !optimizer.actionResult.isEmpty {
-                Label(
-                    optimizer.actionResult,
-                    systemImage: optimizer.actionResultIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(optimizer.actionResultIsWarning ? .orange : .green)
-            }
-
             HStack {
                 Image(systemName: "checkmark.shield").foregroundStyle(.green)
-                Text("不会删除个人文档或源代码").font(.caption).foregroundStyle(.secondary)
+                Text("清理前会再次检查文件身份、大小和修改时间").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("查看日志") { optimizer.showLog() }.buttonStyle(.link).font(.caption)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 4)
-        .alert("清倒废纸篓？", isPresented: $optimizer.confirmEmptyTrash) {
-            Button("清倒废纸篓", role: .destructive) { optimizer.emptyTrash() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("将永久删除废纸篓中的全部内容（约 \(Format.bytes(optimizer.extraCleanup?.trashBytes ?? 0))），操作不可撤销。")
-        }
         .alert("清理所选开发缓存？", isPresented: $optimizer.confirmCleanDev) {
             Button("清理", role: .destructive) { optimizer.cleanSelectedDevCaches() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清空已勾选的 \(optimizer.selectedDevCachePaths.count) 个开发缓存目录内容，下次构建或安装依赖时会自动重新下载/生成。")
+            Text("将清理已勾选的 \(optimizer.selectedDevCachePaths.count) 个开发缓存目录中已扫描且超过 14 天的文件。请先结束构建任务，后续可能需要重新生成缓存。")
         }
     }
 }
@@ -735,252 +673,172 @@ struct OptimizationView: View {
 
 struct ProcessManagerView: View {
     @ObservedObject var optimizer: Optimizer
-
-    private var suspectPIDs: Set<Int32> {
-        Set(optimizer.snapshot.freezeSuspects.map(\.process.pid))
+    private func request(_ p: ProcessItem, force: Bool, tree: Bool = false) {
+        optimizer.pendingForceTerminate = force
+        optimizer.pendingTerminateTree = tree
+        optimizer.pendingTerminateProcess = p
     }
-
-    private var displayed: [ProcessItem] {
-        var base = optimizer.snapshot.allProcesses
-
-        switch optimizer.processFilter {
-        case .all:
-            break
-        case .abnormal:
-            base = base.filter {
-                suspectPIDs.contains($0.pid) || $0.isUninterruptible || $0.isZombie || $0.isStopped || $0.isHighCPU
-            }
-        case .app:
-            base = base.filter { $0.kind == .app }
-        case .background:
-            base = base.filter { $0.kind == .background }
-        case .system:
-            base = base.filter { $0.kind == .system }
-        }
-
-        let query = optimizer.processSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty {
-            base = base.filter {
-                $0.displayName.localizedCaseInsensitiveContains(query)
-                    || $0.name.localizedCaseInsensitiveContains(query)
-                    || $0.executablePath.localizedCaseInsensitiveContains(query)
-                    || String($0.pid).contains(query)
-            }
-        }
-
-        switch optimizer.processSort {
-        case .cpu:
-            base.sort { $0.cpu > $1.cpu }
-        case .memory:
-            base.sort { $0.memoryBytes > $1.memoryBytes }
-        case .cpuTime:
-            base.sort { $0.cpuTimeSeconds > $1.cpuTimeSeconds }
-        case .abnormal:
-            base.sort { lhs, rhs in
-                let la = suspectPIDs.contains(lhs.pid) || lhs.isUninterruptible || lhs.isZombie
-                let ra = suspectPIDs.contains(rhs.pid) || rhs.isUninterruptible || rhs.isZombie
-                if la != ra { return la }
-                return lhs.cpu > rhs.cpu
-            }
-        }
-
-        return Array(base.prefix(150))
-    }
-
-    private func isHighlighted(_ process: ProcessItem) -> Bool {
-        optimizer.processSort == .memory ? process.isHighMemory : process.isHighCPU
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            PageHeader(optimizer: optimizer)
-
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("全量进程管理").font(.title3.weight(.semibold))
-                    Text("搜索覆盖全部 \(optimizer.snapshot.totalProcessCount) 个进程；支持强制结束用户级或管理员级卡死系统进程。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button { optimizer.refreshMetrics(forceProcesses: true) } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-            }
-
-            HStack(spacing: 8) {
-                Picker("", selection: $optimizer.processFilter) {
-                    ForEach(ProcessFilter.allCases) { f in
-                        Text(f.title).tag(f)
+    private func row(_ p: ProcessItem) -> some View {
+        HStack(spacing: 9) {
+            ProcessIconView(pid: p.pid, size: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(p.displayName).lineLimit(1)
+                    if p.terminatePolicy != .normal {
+                        PolicyBadge(policy: p.terminatePolicy)
+                    }
+                    if p.isZombie {
+                        Text("僵尸")
+                            .font(.caption2)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(.secondary.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                    if p.isUninterruptible {
+                        Text("U 卡死")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(.orange.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.orange)
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 245)
-
-                Picker("", selection: $optimizer.processSort) {
-                    ForEach(ProcessSort.allCases) { s in
-                        Text(s.title).tag(s)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(width: 105)
-
-                TextField("全量搜索进程名 / 路径 / PID…", text: $optimizer.processSearchText)
-                    .textFieldStyle(.roundedBorder)
-
-                Button {
-                    optimizer.prepareMemoryReleaseSheet()
-                } label: {
-                    Label("释放内存", systemImage: "memorychip.fill")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .tint(.orange)
-                .disabled(optimizer.isRunning || optimizer.memoryReleaseCandidates.isEmpty)
+                Text("PID \(String(p.pid)) · 运行 \(p.elapsedText) · CPU 累计 \(p.cpuTimeText)").font(.caption)
+                    .foregroundStyle(.secondary).lineLimit(1)
             }
-
-            if displayed.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: optimizer.snapshot.allProcesses.isEmpty ? "exclamationmark.triangle" : "magnifyingglass")
-                        .font(.title2).foregroundStyle(.orange)
-                    Text(optimizer.snapshot.allProcesses.isEmpty ? "进程列表暂不可用" : "没有匹配的进程")
-                        .font(.headline)
-                    Text(optimizer.snapshot.allProcesses.isEmpty
-                         ? "当前环境限制了 ps 命令，指标采集不受影响。"
-                         : "请尝试其他关键词、切换分类筛选或清空搜索框。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 10))
+            Spacer()
+            Text(p.cpuText).frame(width: 60, alignment: .trailing).foregroundStyle(
+                p.isHighCPU ? Color.orange : Color.primary)
+            Text(p.memoryText).frame(width: 82, alignment: .trailing).foregroundStyle(.secondary)
+            Button {
+                optimizer.inspectedProcess = p
+            } label: {
+                Image(systemName: "info.circle")
+            }.buttonStyle(.borderless).help("进程详情")
+            if !p.canTerminate {
+                Button(p.isZombie ? "僵尸" : "受保护") {}
+                    .controlSize(.small).buttonStyle(.bordered).disabled(true)
+            } else if p.requiresAdminToTerminate {
+                Button("授权结束") { request(p, force: true) }
+                    .controlSize(.small).buttonStyle(.bordered).tint(.orange).disabled(optimizer.busy)
+            } else if p.terminatePolicy == .restartableSystem {
+                Button("重启") { request(p, force: false) }
+                    .controlSize(.small).buttonStyle(.bordered).tint(.purple).disabled(optimizer.busy)
             } else {
-                List(displayed) { process in
-                    HStack(spacing: 10) {
-                        ProcessIconView(pid: process.pid, size: 22)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(process.displayName)
-                                    .fontWeight(isHighlighted(process) ? .medium : .regular)
-                                    .lineLimit(1)
-                                Text(process.kind.badgeText)
-                                    .font(.caption2)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(badgeColor(process.kind).opacity(0.15), in: Capsule())
-                                    .foregroundStyle(badgeColor(process.kind))
-                                if process.terminatePolicy == .restartableSystem || process.terminatePolicy == .privilegedSystem {
-                                    PolicyBadge(policy: process.terminatePolicy)
-                                }
-                                if process.isUninterruptible || process.isZombie {
-                                    Text(process.state)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 5).padding(.vertical, 1)
-                                        .background(.red.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(.red)
-                                }
-                            }
-                            Text("PID \(process.pid) · 运行 \(process.elapsedText) · CPU累计 \(process.cpuTimeText)\(process.childCount > 0 ? " · \(process.childCount) 子进程" : "")")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(process.cpuText).monospacedDigit()
-                                .foregroundStyle(process.isHighCPU ? .orange : .secondary)
-                            Text(process.memoryText).monospacedDigit()
-                                .foregroundStyle(process.isHighMemory ? .orange : .secondary)
-                        }
-                        .font(.caption)
-
-                        Button {
-                            optimizer.inspectedProcess = process
-                        } label: {
-                            Image(systemName: "info.circle")
-                        }
-                        .buttonStyle(.borderless)
-
-                        Button(process.terminatePolicy == .normal ? "退出" : "强杀") {
-                            optimizer.pendingForceTerminate = (process.terminatePolicy != .normal)
-                            optimizer.pendingTerminateTree = false
-                            optimizer.pendingTerminateProcess = process
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(process.terminatePolicy == .normal ? nil : .red)
-                        .disabled(!process.canTerminate)
-                    }
-                    .padding(.vertical, 2)
-                    .contextMenu {
-                        Button("查看详情与父进程链") {
-                            optimizer.inspectedProcess = process
-                        }
-                        Button("在访达中显示可执行文件") {
-                            optimizer.revealExecutable(process)
-                        }
-                        Divider()
-                        if process.terminatePolicy == .normal {
-                            Button("优雅退出") {
-                                optimizer.pendingForceTerminate = false
-                                optimizer.pendingTerminateTree = false
-                                optimizer.pendingTerminateProcess = process
-                            }
-                        }
-                        Button(process.terminatePolicy == .privilegedSystem ? "管理员强杀 (SIGKILL)" : "强制结束 (SIGKILL)", role: .destructive) {
-                            optimizer.pendingForceTerminate = true
-                            optimizer.pendingTerminateTree = false
-                            optimizer.pendingTerminateProcess = process
-                        }
-                        .disabled(!process.canTerminate)
-
-                        if process.childCount > 0 && process.canTerminate {
-                            Button("强制结束整个进程树 (\(process.childCount + 1))", role: .destructive) {
-                                optimizer.pendingForceTerminate = true
-                                optimizer.pendingTerminateTree = true
-                                optimizer.pendingTerminateProcess = process
-                            }
-                        }
+                Button("退出") { request(p, force: false) }
+                    .controlSize(.small).buttonStyle(.bordered).disabled(optimizer.busy)
+            }
+        }.monospacedDigit().padding(.vertical, 3).contentShape(Rectangle())
+            .contextMenu {
+                Button("查看详情") { optimizer.inspectedProcess = p }
+                Button("在访达中显示") { optimizer.revealExecutable(p) }
+                if p.canTerminate {
+                    Divider()
+                    Button(
+                        p.requiresAdminToTerminate
+                            ? "管理员结束 (TERM)"
+                            : (p.terminatePolicy == .restartableSystem ? "重启组件 (TERM)" : "正常退出")
+                    ) { request(p, force: false) }
+                    Button(
+                        p.requiresAdminToTerminate ? "管理员强制结束 (KILL)" : "强制结束 (KILL)",
+                        role: .destructive
+                    ) { request(p, force: true) }
+                    if p.canTerminateTree && p.childCount > 0 {
+                        Button("查看并结束进程树…", role: .destructive) { request(p, force: true, tree: true) }
                     }
                 }
-                .listStyle(.inset)
             }
-
-            if !optimizer.actionResult.isEmpty {
-                Label(
-                    optimizer.actionResult,
-                    systemImage: optimizer.actionResultIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
-                )
-                .font(.caption)
-                .foregroundStyle(optimizer.actionResultIsWarning ? .orange : .green)
+    }
+    @ViewBuilder private func groupedRow(_ group: AppGroup) -> some View {
+        if group.members.count == 1 {
+            row(group.root)
+        } else {
+            DisclosureGroup(
+                isExpanded: Binding(
+                    get: { optimizer.expanded.contains(group.id) },
+                    set: { open in
+                        if open { optimizer.expanded.insert(group.id) } else { optimizer.expanded.remove(group.id) }
+                    })
+            ) {
+                ForEach(group.members) { p in row(p) }
+            } label: {
+                HStack {
+                    ProcessIconView(pid: group.id, size: 22)
+                    Text(group.root.displayName).fontWeight(.semibold).lineLimit(1)
+                    Text("\(group.members.count) 个进程").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Text(String(format: "%.1f%%", group.cpu)).monospacedDigit()
+                    Text(Format.bytes(group.bytes)).monospacedDigit().foregroundStyle(.secondary).frame(
+                        width: 85, alignment: .trailing)
+                    Button("详情") { optimizer.inspectedProcess = group.root }.controlSize(.small).buttonStyle(.bordered)
+                }.padding(.vertical, 5)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .padding(.top, 4)
     }
-
-    private func badgeColor(_ kind: ProcessKind) -> Color {
-        switch kind {
-        case .app: return .blue
-        case .background: return .secondary
-        case .system: return .purple
+    var body: some View {
+        let suspectIDs = Set(optimizer.snapshot.freezeSuspects.map(\.process.pid))
+        let terms = optimizer.processSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sort = optimizer.processSort
+        let filter = optimizer.processFilter
+        let all = optimizer.snapshot.allProcesses
+        let ids = Set(
+            all.filter { p in
+                let hit: Bool
+                switch filter {
+                case .all: hit = true
+                case .abnormal: hit = suspectIDs.contains(p.pid)
+                case .app: hit = p.kind == .app
+                case .background: hit = p.kind == .background
+                case .system: hit = p.kind == .system
+                }
+                return hit
+                    && (terms.isEmpty || p.displayName.localizedCaseInsensitiveContains(terms)
+                        || p.executablePath.localizedCaseInsensitiveContains(terms) || String(p.pid).contains(terms))
+            }.map(\.pid))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Picker("显示", selection: $optimizer.grouped) {
+                    Text("按应用归组").tag(true)
+                    Text("独立进程").tag(false)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 190)
+                Text("匹配 \(ids.count) / \(all.count)").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("选择要退出的应用…") { optimizer.prepareMemoryReleaseSheet() }.disabled(optimizer.busy)
+            }
+            HStack(spacing: 10) {
+                Picker("过滤", selection: $optimizer.processFilter) {
+                    ForEach(ProcessFilter.allCases) { f in Text(f.title).tag(f) }
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 240)
+                Picker("排序", selection: $optimizer.processSort) {
+                    ForEach(ProcessSort.allCases) { s in Text(s.title).tag(s) }
+                }.labelsHidden().frame(width: 112)
+                TextField("搜索名称、路径或 PID", text: $optimizer.processSearchText).textFieldStyle(.roundedBorder)
+            }
+            if ids.isEmpty {
+                Text(all.isEmpty ? "等待进程数据，请稍后刷新。" : "暂无匹配项目").foregroundStyle(.secondary).frame(
+                    maxWidth: .infinity, maxHeight: .infinity)
+            } else if optimizer.grouped {
+                let data = ProcessOrder.groups(optimizer.groups, ids: ids, sort: sort, suspects: suspectIDs)
+                List(data) { group in groupedRow(group) }.listStyle(.inset)
+                Text("显示匹配项所属的完整分组。展开可查看各进程，汇总值为组内各项之和。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                let data = ProcessOrder.rows(all.filter { ids.contains($0.pid) }, sort: sort, suspects: suspectIDs)
+                List(data) { item in row(item) }.listStyle(.inset)
+                Text("右键查看更多操作。用户级系统组件可重启/强杀，高权限系统进程支持管理员授权结束；内核与会话关键进程受保护。").font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 }
-
-// MARK: - 交互式释放内存 Sheet
-
 struct MemoryReleaseSheet: View {
     @ObservedObject var optimizer: Optimizer
 
-    private var candidates: [ProcessItem] { optimizer.memoryReleaseCandidates }
+    private var candidates: [ProcessItem] { optimizer.memoryList }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("选择要释放内存的进程").font(.title3.weight(.bold))
-                    Text("已自动排除系统服务、输入法与 Apple XPC 进程；你刚才使用的应用默认不勾选。")
+                    Text("选择要退出的应用").font(.title3.weight(.bold))
+                    Text("仅请求正常退出，请先保存工作。列表显示采样时的占用，实际释放量可能不同。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -998,25 +856,30 @@ struct MemoryReleaseSheet: View {
                 .buttonStyle(.bordered).controlSize(.small)
 
                 Spacer()
-                Text("已选 \(optimizer.selectedMemoryReleasePIDs.count) 项 · 预计释放 \(Format.bytes(optimizer.selectedMemoryReleaseTotalBytes))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                Text(
+                    "已选 \(optimizer.selectedMemoryReleasePIDs.count) 项 · 原占用 \(Format.bytes(optimizer.selectedMemoryReleaseTotalBytes))"
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
             }
 
             List(candidates) { item in
                 let isSelected = optimizer.selectedMemoryReleasePIDs.contains(item.pid)
                 let isRecent = (item.pid == optimizer.lastExternalAppPID)
                 HStack(spacing: 10) {
-                    Toggle("", isOn: Binding(
-                        get: { isSelected },
-                        set: { checked in
-                            if checked {
-                                optimizer.selectedMemoryReleasePIDs.insert(item.pid)
-                            } else {
-                                optimizer.selectedMemoryReleasePIDs.remove(item.pid)
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { isSelected },
+                            set: { checked in
+                                if checked {
+                                    optimizer.selectedMemoryReleasePIDs.insert(item.pid)
+                                } else {
+                                    optimizer.selectedMemoryReleasePIDs.remove(item.pid)
+                                }
                             }
-                        }
-                    ))
+                        )
+                    )
                     .labelsHidden()
 
                     ProcessIconView(pid: item.pid, size: 22)
@@ -1033,7 +896,7 @@ struct MemoryReleaseSheet: View {
                                     .foregroundStyle(.blue)
                             }
                         }
-                        Text("PID \(item.pid) · \(item.kind.badgeText)")
+                        Text("PID \(String(item.pid)) · \(item.kind.badgeText)")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -1082,7 +945,7 @@ struct CacheCleanSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("选择要清理的过期缓存目录").font(.title3.weight(.bold))
-                Text("仅删除 \(optimizer.cacheScan?.daysThreshold ?? 7) 天前修改的普通文件，不会删除目录结构、数据库或配置文件。")
+                Text("仅删除 \(optimizer.cacheScan?.daysThreshold ?? 7) 天前修改的普通文件，会跳过已变化的文件和常见数据库文件。")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -1098,24 +961,29 @@ struct CacheCleanSheet: View {
                 .buttonStyle(.bordered).controlSize(.small)
 
                 Spacer()
-                Text("已选 \(optimizer.selectedCacheBundles.count) 个目录 · \(optimizer.selectedCacheFileCount) 项 · \(Format.bytes(optimizer.selectedCacheTotalBytes))")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                Text(
+                    "已选 \(optimizer.selectedCacheBundles.count) 个目录 · \(optimizer.selectedCacheFileCount) 项 · \(Format.bytes(optimizer.selectedCacheTotalBytes))"
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
             }
 
             List(bundles) { group in
                 let isSelected = optimizer.selectedCacheBundles.contains(group.bundleName)
                 HStack(spacing: 10) {
-                    Toggle("", isOn: Binding(
-                        get: { isSelected },
-                        set: { checked in
-                            if checked {
-                                optimizer.selectedCacheBundles.insert(group.bundleName)
-                            } else {
-                                optimizer.selectedCacheBundles.remove(group.bundleName)
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { isSelected },
+                            set: { checked in
+                                if checked {
+                                    optimizer.selectedCacheBundles.insert(group.bundleName)
+                                } else {
+                                    optimizer.selectedCacheBundles.remove(group.bundleName)
+                                }
                             }
-                        }
-                    ))
+                        )
+                    )
                     .labelsHidden()
 
                     Image(systemName: "folder.fill").foregroundStyle(.blue)
@@ -1145,7 +1013,7 @@ struct CacheCleanSheet: View {
                 Button(role: .destructive) {
                     optimizer.cleanSelectedCaches()
                 } label: {
-                    Text("清理所选 (\(Format.bytes(optimizer.selectedCacheTotalBytes)))")
+                    Text("永久删除所选 (\(Format.bytes(optimizer.selectedCacheTotalBytes)))")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
@@ -1179,27 +1047,6 @@ struct ProcessIconView: View {
     }
 }
 
-struct PageHeader: View {
-    @ObservedObject var optimizer: Optimizer
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "gauge.with.dots.needle.67percent")
-                .font(.system(size: 30)).foregroundStyle(.blue)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Mac Care").font(.system(size: 22, weight: .bold))
-                Text("系统状态、卡死急救与安全优化 · v4.0").font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Text("\(Int(optimizer.snapshot.collectDuration * 1000)) ms")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-            Circle().fill(optimizer.isRunning ? .orange : .green).frame(width: 10, height: 10)
-        }
-        .padding(.bottom, 2)
-    }
-}
-
 struct InfoRow: View {
     let title: String
     let value: String
@@ -1215,22 +1062,64 @@ struct InfoRow: View {
     }
 }
 
-struct MetricCard: View {
-    let title: String
-    let value: String
-    let icon: String
-
+struct FileReview: View {
+    @ObservedObject var optimizer: Optimizer
+    let review: ReviewList
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon).font(.title3).foregroundStyle(.blue)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.caption).foregroundStyle(.secondary)
-                Text(value).font(.headline).monospacedDigit().lineLimit(1)
+        let marked = optimizer.markedPaths
+        let size = review.files.filter { marked.contains($0.id) }.reduce(Int64(0)) { $0 + $1.bytes }
+        VStack(alignment: .leading, spacing: 12) {
+            Text(review.trash ? "选择废纸篓中的文件" : "选择过期日志").font(.title3.bold())
+            Text(review.trash ? "仅显示顶层普通文件。保留文件夹、隐藏项和扫描后新增的文件。" : "仅列出超过 14 天的日志。扫描后发生变化的文件会被跳过。").font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("全选") { optimizer.markedPaths = Set(review.files.map(\.id)) }
+                Button("取消全选") { optimizer.markedPaths = [] }
+                Spacer()
+                Text("已选 \(marked.count) 项 · \(Format.bytes(size))").monospacedDigit()
+            }.controlSize(.small)
+            List(review.files) { file in
+                HStack {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { marked.contains(file.id) },
+                            set: { on in
+                                if on {
+                                    optimizer.markedPaths.insert(file.id)
+                                } else {
+                                    optimizer.markedPaths.remove(file.id)
+                                }
+                            })
+                    ).labelsHidden()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(file.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        Text(
+                            file.url.deletingLastPathComponent().lastPathComponent + " · "
+                                + file.modified.formatted(date: .abbreviated, time: .shortened)
+                        ).font(.caption).foregroundStyle(.secondary)
+                    }.help(file.url.path)
+                    Spacer()
+                    Text(Format.bytes(file.bytes)).monospacedDigit()
+                    Button {
+                        optimizer.revealPath(file.url.path)
+                    } label: {
+                        Image(systemName: "folder")
+                    }.buttonStyle(.borderless)
+                }
             }
-            Spacer()
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+            HStack {
+                Button("取消") { optimizer.reviewedFiles = nil }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("永久删除所选…", role: .destructive) { optimizer.deleteConfirmed = true }.disabled(
+                    marked.isEmpty || optimizer.busy)
+            }
+        }.padding(20).frame(width: 555, height: 450)
+            .alert("永久删除选中的 \(marked.count) 项？", isPresented: $optimizer.deleteConfirmed) {
+                Button("永久删除", role: .destructive) { optimizer.deleteReviewed(review) }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("操作无法撤销，将重新核对文件身份及修改时间。")
+            }
     }
 }

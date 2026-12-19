@@ -1,5 +1,5 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
 @main
 struct MacCareApp: App {
@@ -8,17 +8,20 @@ struct MacCareApp: App {
     @AppStorage("enableMenuBarGuardian") private var enableMenuBarGuardian = true
 
     var body: some Scene {
-        WindowGroup("Mac Care", id: "main") {
+        Window("MacCare 5.1", id: "main") {
             ContentView(optimizer: optimizer)
         }
-        .defaultSize(width: 740, height: 640)
+        .defaultSize(width: 980, height: 736)
 
         MenuBarExtra(isInserted: $enableMenuBarGuardian) {
             MenuBarRescueView(optimizer: optimizer)
         } label: {
-            let alert = optimizer.snapshot.loadInfo.isOverloaded || !optimizer.snapshot.freezeSuspects.isEmpty
+            let alert = optimizer.snapshot.sustainedLoad || optimizer.health.isCritical
             let cpuText = optimizer.snapshot.cpu.map { String(format: "%.0f%%", $0) } ?? ""
-            Label(cpuText, systemImage: alert ? "exclamationmark.triangle.fill" : "gauge.with.dots.needle.67percent")
+            Label(
+                alert ? "负载提醒 " + cpuText : cpuText,
+                systemImage: alert ? "exclamationmark.triangle.fill" : "waveform.path.ecg"
+            ).labelStyle(.titleAndIcon)
         }
         .menuBarExtraStyle(.window)
     }

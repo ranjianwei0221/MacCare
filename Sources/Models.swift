@@ -3,9 +3,9 @@ import Foundation
 // MARK: - 进程模型与分级强杀策略
 
 enum ProcessKind: String, Equatable {
-    case app        // 普通前台 GUI 应用 (.regular)
-    case background // 后台应用 / 用户进程
-    case system     // 系统服务 / 守护进程 / 输入法
+    case app  // 普通前台 GUI 应用 (.regular)
+    case background  // 后台应用 / 用户进程
+    case system  // 系统服务 / 守护进程 / 输入法
 
     var badgeText: String {
         switch self {
@@ -17,30 +17,30 @@ enum ProcessKind: String, Equatable {
 }
 
 enum TerminatePolicy: String, Equatable {
-    case forbidden          // 内核/launchd/MacCare 自身，绝对不可结束
-    case normal             // 当前用户的普通应用或后台进程
-    case restartableSystem  // 当前用户级系统组件/输入法/Apple XPC，强杀后会自动重启
-    case privilegedSystem   // 非当前用户（root/_coreaudiod/_windowserver 等）系统进程，需管理员授权强杀
+    case forbidden  // 内核/launchd/MacCare 自身，绝对不可结束
+    case normal  // 当前用户的普通应用或后台进程
+    case restartableSystem  // 当前用户级系统组件/输入法/Apple XPC，只读
+    case privilegedSystem  // 非当前用户（root/_coreaudiod/_windowserver 等）系统进程，只读
 
     var badgeText: String {
         switch self {
         case .forbidden: return "受保护"
         case .normal: return "常规"
-        case .restartableSystem: return "系统·自恢复"
-        case .privilegedSystem: return "系统·需管理员"
+        case .restartableSystem: return "系统·可重启"
+        case .privilegedSystem: return "系统·需授权"
         }
     }
 
     var descriptionText: String {
         switch self {
         case .forbidden:
-            return "核心系统进程或 Mac Care 自身，禁止结束以防止内核崩溃。"
+            return "核心系统进程、桌面会话或 MacCare 自身，绝对禁止结束。"
         case .normal:
-            return "当前用户的常规应用或后台进程，可直接优雅退出或强制结束（SIGKILL）。"
+            return "当前用户的常规应用或后台进程，优先尝试正常退出；卡死时可强制结束。"
         case .restartableSystem:
-            return "当前用户级系统服务或输入法，卡死时可直接强杀，macOS 通常会自动重启恢复。"
+            return "当前用户级系统组件或服务，卡死时可直接结束或强制结束，系统通常会自动重建。"
         case .privilegedSystem:
-            return "高权限系统进程（如 root 或专用系统账户），强杀将触发 macOS 管理员身份验证。"
+            return "系统级高权限进程，卡死时可通过管理员授权结束或强制结束；受 SIP 保护的进程可能无法直接终止。"
         }
     }
 }
@@ -66,8 +66,14 @@ struct ProcessItem: Identifiable, Equatable {
     let isSessionDestructive: Bool
     let isSafeReleaseCandidate: Bool
 
+    var stamp: ProcessStamp? = nil
     var id: Int32 { pid }
-    var canTerminate: Bool { terminatePolicy != .forbidden }
+    var requiresAdminToTerminate: Bool { terminatePolicy == .privilegedSystem }
+    var canTerminate: Bool { terminatePolicy != .forbidden && !isSessionDestructive && !isZombie && stamp != nil }
+    var canTerminateTree: Bool {
+        (terminatePolicy == .normal || terminatePolicy == .restartableSystem)
+            && !isSessionDestructive && !isZombie && stamp != nil
+    }
     var isSystemProcess: Bool { kind == .system }
     var isUninterruptible: Bool { state.hasPrefix("U") }
     var isZombie: Bool { state.hasPrefix("Z") }
@@ -134,7 +140,7 @@ enum FreezeSeverity: Int, Comparable, Equatable {
     }
 
     var label: String {
-        self == .critical ? "严重异常" : "需关注"
+        self == .critical ? "持续高占用" : "需关注"
     }
 }
 
@@ -216,13 +222,15 @@ struct MetricsSnapshot {
     var uptimeSeconds: TimeInterval = 0
     var loadInfo: SystemLoadInfo = .empty
     var allProcesses: [ProcessItem] = []
-    var processes: [ProcessItem] = []          // Top CPU
-    var memoryProcesses: [ProcessItem] = []    // Top 物理内存
+    var processes: [ProcessItem] = []  // Top CPU
+    var memoryProcesses: [ProcessItem] = []  // Top 物理内存
     var freezeSuspects: [FreezeSuspect] = []
     var ppidFanOuts: [(parent: ProcessItem?, ppid: Int32, childCount: Int)] = []
     var kernelTaskHint: String?
     var totalProcessCount: Int = 0
     var processesAvailable: Bool = true
+    var processDate: Date?
+    var sustainedLoad = false
     var sampledAt: Date = Date()
     var collectDuration: TimeInterval = 0
 
@@ -249,9 +257,7 @@ enum Health {
     static func evaluate(_ m: MetricsSnapshot) -> HealthAssessment {
         var score = 100
         let cpu = m.cpu ?? 0
-        if cpu > 85 { score -= 30 }
-        else if cpu > 65 { score -= 15 }
-        else if cpu > 45 { score -= 6 }
+        if cpu > 85 { score -= 30 } else if cpu > 65 { score -= 15 } else if cpu > 45 { score -= 6 }
 
         switch m.memoryPressure {
         case .critical:
@@ -266,11 +272,13 @@ enum Health {
             score -= 8
         }
 
-        if m.diskFreeGB >= 0 && m.diskFreeGB < 10 { score -= 25 }
-        else if m.diskFreeGB >= 0 && m.diskFreeGB < 25 { score -= 10 }
+        if m.diskFreeGB >= 0 && m.diskFreeGB < 10 {
+            score -= 25
+        } else if m.diskFreeGB >= 0 && m.diskFreeGB < 25 {
+            score -= 10
+        }
 
-        if m.loadInfo.loadRatio >= 2.5 { score -= 18 }
-        else if m.loadInfo.loadRatio >= 1.5 { score -= 10 }
+        if m.loadInfo.loadRatio >= 2.5 { score -= 18 } else if m.loadInfo.loadRatio >= 1.5 { score -= 10 }
 
         switch m.loadInfo.thermalState {
         case .critical: score -= 16
@@ -285,21 +293,30 @@ enum Health {
             score -= 5
         }
 
+        if !criticalSuspects.isEmpty || m.memoryPressure == .critical || m.loadInfo.thermalState == .critical {
+            score = min(score, 59)
+        } else if !m.freezeSuspects.isEmpty || m.sustainedLoad || m.memoryPressure == .warning
+            || (m.diskFreeGB >= 0 && m.diskFreeGB < 25) || m.loadInfo.isOverloaded || cpu > 65
+        {
+            score = min(score, 79)
+        }
         let finalScore = max(0, min(100, score))
-        let label = finalScore >= 80 ? "状态良好" : (finalScore >= 60 ? "需要关注" : "建议立即处理")
-
-        var advice = "系统状态良好，Mac Care 会持续监测异常占用与卡死风险。"
-        if !criticalSuspects.isEmpty {
-            let names = criticalSuspects.prefix(2).map(\.process.displayName).joined(separator: "、")
-            advice = "检测到严重异常进程（\(names)），建议立即前往「卡死急救」查看诊断并强制结束。"
-        } else if m.loadInfo.isOverloaded {
-            advice = "系统负载或温度偏高（负载 \(String(format: "%.1f", m.loadInfo.load1)) / \(m.loadInfo.logicalCores) 核），建议在「卡死急救」中排查高占用或子进程风暴。"
-        } else if cpu > 65 {
-            advice = "CPU 占用偏高（\(String(format: "%.0f%%", cpu))），建议先保存工作，再关闭高占用应用。"
-        } else if m.memoryPressure == .critical || m.memoryPressure == .warning {
-            advice = "系统内存压力\(m.memoryPressure.label)，建议点击「释放内存」勾选关闭暂不使用的应用。"
+        let label = finalScore >= 80 ? "状态良好" : (finalScore >= 60 ? "需要关注" : "建议检查")
+        var advice = "当前负载平稳，暂时无需操作。"
+        if m.loadInfo.thermalState == .critical || m.loadInfo.thermalState == .serious {
+            advice = "设备温度偏高，建议暂停高负载任务并保持通风。"
+        } else if m.memoryPressure != .normal {
+            advice = "内存压力\(m.memoryPressure.label)，请先保存工作，再退出暂时不用的应用。"
+        } else if let suspect = m.freezeSuspects.first {
+            advice = "\(suspect.process.displayName) 持续出现\(suspect.reasons.first ?? "较高占用")，请确认任务是否仍在进行。"
+        } else if m.sustainedLoad || m.loadInfo.isOverloaded || cpu > 65 {
+            advice = "系统较忙。若正在编译或导出，请等待任务完成，持续卡顿可查看诊断。"
         } else if m.diskFreeGB >= 0 && m.diskFreeGB < 25 {
-            advice = "磁盘可用空间偏少（\(String(format: "%.1f GB", m.diskFreeGB))），建议先扫描过期缓存与开发缓存。"
+            advice = "磁盘可用空间不足 25 GB，可扫描过期缓存并选择清理。"
+        } else if finalScore < 80 {
+            advice = "多项资源占用偏高，请查看趋势，并检查近期运行的任务。"
+        } else if !m.processesAvailable {
+            advice = "进程数据暂不可用，当前评分仅依据系统指标。"
         }
 
         return HealthAssessment(
@@ -336,7 +353,7 @@ struct SystemQuickAction: Identifiable {
         case icloud
         case audio
         case bluetooth
-        case spotlight
+        case spotlight, dns, cache, desktop
     }
 
     let kind: Kind
@@ -347,15 +364,33 @@ struct SystemQuickAction: Identifiable {
 
     var id: String { kind.rawValue }
 
+    static let dns = Self(kind: .dns, title: "刷新 DNS 缓存", subtitle: "仅用于网络解析异常", icon: "network", requiresAdmin: false)
+    static let desktop = Self(
+        kind: .desktop, title: "刷新桌面", subtitle: "将请求重启访达与程序坞", icon: "macwindow", requiresAdmin: false)
+    static let cache = Self(
+        kind: .cache, title: "重启缓存服务", subtitle: "将请求重启用户偏好和文件列表服务", icon: "arrow.clockwise", requiresAdmin: false)
     static let all: [SystemQuickAction] = [
-        SystemQuickAction(kind: .finder, title: "重启访达 (Finder)", subtitle: "桌面无响应、文件夹卡转圈", icon: "macwindow", requiresAdmin: false),
-        SystemQuickAction(kind: .dock, title: "重启程序坞 (Dock)", subtitle: "调度中心/切换窗口卡死", icon: "dock.rectangle", requiresAdmin: false),
-        SystemQuickAction(kind: .menuBar, title: "重启菜单栏与控制中心", subtitle: "顶部状态栏卡死或图标消失", icon: "menubar.rectangle", requiresAdmin: false),
-        SystemQuickAction(kind: .inputMethods, title: "重启输入法", subtitle: "中英文无法切换、候选框卡住", icon: "character.cursor.ibeam", requiresAdmin: false),
-        SystemQuickAction(kind: .icloud, title: "重启 iCloud 同步", subtitle: "bird / cloudd 长期占满 CPU", icon: "icloud", requiresAdmin: false),
-        SystemQuickAction(kind: .audio, title: "重启音频服务", subtitle: "系统无声音、蓝牙耳机卡顿", icon: "speaker.wave.2.fill", requiresAdmin: true),
-        SystemQuickAction(kind: .bluetooth, title: "重启蓝牙守护进程", subtitle: "键鼠断连、蓝牙无响应", icon: "antenna.radiowaves.left.and.right", requiresAdmin: true),
-        SystemQuickAction(kind: .spotlight, title: "重启 Spotlight 索引", subtitle: "mds_stores 疯狂读盘发热", icon: "magnifyingglass", requiresAdmin: true)
+        SystemQuickAction(
+            kind: .finder, title: "重启访达 (Finder)", subtitle: "桌面无响应、文件夹卡转圈", icon: "macwindow", requiresAdmin: false),
+        SystemQuickAction(
+            kind: .dock, title: "重启程序坞 (Dock)", subtitle: "调度中心/切换窗口卡死", icon: "dock.rectangle", requiresAdmin: false),
+        SystemQuickAction(
+            kind: .menuBar, title: "重启菜单栏与控制中心", subtitle: "顶部状态栏卡死或图标消失", icon: "menubar.rectangle",
+            requiresAdmin: false),
+        SystemQuickAction(
+            kind: .inputMethods, title: "重启输入法", subtitle: "中英文无法切换、候选框卡住", icon: "character.cursor.ibeam",
+            requiresAdmin: false),
+        SystemQuickAction(
+            kind: .icloud, title: "重启 iCloud 同步", subtitle: "bird / cloudd 长期占满 CPU", icon: "icloud",
+            requiresAdmin: false),
+        SystemQuickAction(
+            kind: .audio, title: "重启音频服务", subtitle: "系统无声音、蓝牙耳机卡顿", icon: "speaker.wave.2.fill", requiresAdmin: true),
+        SystemQuickAction(
+            kind: .bluetooth, title: "重启蓝牙守护进程", subtitle: "键鼠断连、蓝牙无响应", icon: "antenna.radiowaves.left.and.right",
+            requiresAdmin: true),
+        SystemQuickAction(
+            kind: .spotlight, title: "重启 Spotlight 索引", subtitle: "mds_stores 持续读取磁盘", icon: "magnifyingglass",
+            requiresAdmin: true),
     ]
 }
 
@@ -365,6 +400,8 @@ struct CacheFile: Identifiable {
     let url: URL
     let bytes: Int64
     let modified: Date
+    let identity: FileStamp
+    let cutoff: Date
 
     var id: String { url.path }
 }
@@ -380,6 +417,7 @@ struct CacheBundleGroup: Identifiable {
 
 struct CacheScanResult {
     var bundles: [CacheBundleGroup] = []
+    var incomplete = false
     var scannedCount: Int = 0
     var skippedBundles: [String] = []
     var daysThreshold: Int = 7
@@ -396,9 +434,14 @@ struct CleanResult {
     let reclaimedBytes: Int64
     let failed: Int
     let cleanedBundleCount: Int
+    var skipped = 0
+    var message: String {
+        "删除 \(removed) 项 · 文件大小 \(Format.bytes(reclaimedBytes)) · 已变化或跳过 \(skipped) 项 · 失败 \(failed) 项"
+    }
 }
 
-struct CleanupItem: Identifiable, Equatable {
+struct CleanupItem: Identifiable {
+    let files: [CacheFile]
     let id: String
     let title: String
     let path: String
@@ -407,9 +450,11 @@ struct CleanupItem: Identifiable, Equatable {
 }
 
 struct ExtraCleanupScanResult {
+    var incomplete = false
     var oldLogFiles: [CacheFile] = []
     var oldLogsBytes: Int64 = 0
     var devCaches: [CleanupItem] = []
+    var trashFiles: [CacheFile] = []
     var trashItemCount: Int = 0
     var trashBytes: Int64 = 0
     var scannedAt: Date = Date()
@@ -472,4 +517,10 @@ enum Format {
     static func time(_ date: Date) -> String {
         DateFormatter.localizedString(from: date, dateStyle: .none, timeStyle: .medium)
     }
+}
+
+struct ReviewList: Identifiable {
+    let id = UUID()
+    let trash: Bool
+    let files: [CacheFile]
 }

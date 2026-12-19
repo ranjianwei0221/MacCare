@@ -1,6 +1,6 @@
-import Foundation
-import Darwin
 import AppKit
+import Darwin
+import Foundation
 
 // MARK: - 子进程执行（线程安全、参数化、防死锁超时）
 
@@ -130,10 +130,11 @@ enum SystemProbe {
     static func collect(
         sampler: CPUSampler,
         includeProcesses: Bool,
+        diskCache: DiskCache? = nil, forceDisk: Bool = false,
         runningApps: [Int32: RunningAppMeta] = [:]
     ) -> MetricsSnapshot {
         let start = Date()
-        var snapshot = populateCoreMetrics(sampler: sampler)
+        var snapshot = populateCoreMetrics(sampler: sampler, diskCache: diskCache, forceDisk: forceDisk)
 
         if includeProcesses {
             let lists = processLists(runningApps: runningApps)
@@ -143,16 +144,6 @@ enum SystemProbe {
             snapshot.totalProcessCount = lists.totalCount
             snapshot.processesAvailable = !lists.all.isEmpty
 
-            let diagnosis = diagnoseFreezeSuspects(
-                allProcesses: lists.all,
-                loadInfo: snapshot.loadInfo,
-                memoryPressure: snapshot.memoryPressure,
-                memoryCompressedGB: snapshot.memoryCompressedGB,
-                memoryTotalGB: snapshot.memoryTotalGB
-            )
-            snapshot.freezeSuspects = diagnosis.suspects
-            snapshot.ppidFanOuts = diagnosis.fanOuts
-            snapshot.kernelTaskHint = diagnosis.kernelTaskHint
         } else {
             snapshot.processesAvailable = true
         }
@@ -162,17 +153,9 @@ enum SystemProbe {
         return snapshot
     }
 
-    /// 菜单栏后台轻量采集：仅调用 Mach / sysctl / getloadavg，不启动 ps 子进程，几乎零开销。
-    static func collectLightweight(sampler: CPUSampler) -> MetricsSnapshot {
-        let start = Date()
-        var snapshot = populateCoreMetrics(sampler: sampler)
-        snapshot.processesAvailable = true
-        snapshot.sampledAt = Date()
-        snapshot.collectDuration = Date().timeIntervalSince(start)
-        return snapshot
-    }
-
-    private static func populateCoreMetrics(sampler: CPUSampler) -> MetricsSnapshot {
+    private static func populateCoreMetrics(sampler: CPUSampler, diskCache: DiskCache? = nil, forceDisk: Bool = false)
+        -> MetricsSnapshot
+    {
         var snapshot = MetricsSnapshot()
         snapshot.cpu = sampler.sample()
 
@@ -188,7 +171,7 @@ enum SystemProbe {
         snapshot.memoryAvailableRatio = mem.availableRatio
         snapshot.memoryPressure = readMemoryPressure(fallbackRatio: mem.availableRatio)
 
-        let disk = readDiskSpace()
+        let disk = diskCache?.read(force: forceDisk, measure: readDiskSpace) ?? readDiskSpace()
         snapshot.diskFreeGB = disk.freeBytes >= 0 ? Double(disk.freeBytes) / gb : -1
         snapshot.diskTotalGB = disk.totalBytes > 0 ? Double(disk.totalBytes) / gb : 0
         snapshot.uptimeSeconds = ProcessInfo.processInfo.systemUptime
@@ -250,7 +233,9 @@ enum SystemProbe {
             }
         }
         guard result == KERN_SUCCESS, total > 0 else {
-            return MemoryReading(usedBytes: 0, totalBytes: total, appBytes: 0, wiredBytes: 0, compressedBytes: 0, cachedBytes: 0, availableRatio: 1)
+            return MemoryReading(
+                usedBytes: 0, totalBytes: total, appBytes: 0, wiredBytes: 0, compressedBytes: 0, cachedBytes: 0,
+                availableRatio: 1)
         }
 
         let internalPages = UInt64(info.internal_page_count)
@@ -282,7 +267,8 @@ enum SystemProbe {
         var level: Int32 = 0
         var size = MemoryLayout<Int32>.size
         if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0,
-           let pressure = MemoryPressure(rawValue: Int(level)) {
+            let pressure = MemoryPressure(rawValue: Int(level))
+        {
             return pressure
         }
         if fallbackRatio < 0.10 { return .critical }
@@ -308,9 +294,10 @@ enum SystemProbe {
         if let values = try? rootURL.resourceValues(forKeys: [
             .volumeAvailableCapacityForImportantUsageKey,
             .volumeAvailableCapacityKey,
-            .volumeTotalCapacityKey
+            .volumeTotalCapacityKey,
         ]) {
-            let free = values.volumeAvailableCapacityForImportantUsage
+            let free =
+                values.volumeAvailableCapacityForImportantUsage
                 ?? values.volumeAvailableCapacity.map(Int64.init)
                 ?? -1
             let total = values.volumeTotalCapacity.map(Int64.init) ?? 0
@@ -367,11 +354,11 @@ enum SystemProbe {
     // MARK: 进程采集与 4 级强杀策略
 
     private static let fatalProcessNames: Set<String> = [
-        "MacCare", "launchd", "kernel_task"
+        "MacCare", "MacCare5", "WindowServer", "loginwindow", "launchd", "kernel_task",
     ]
 
     private static let sessionDestructiveNames: Set<String> = [
-        "WindowServer", "loginwindow", "launchd", "kernel_task"
+        "WindowServer", "loginwindow", "launchd", "kernel_task",
     ]
 
     private static let protectedProcessNames: Set<String> = [
@@ -380,7 +367,7 @@ enum SystemProbe {
         "powerd", "backupd", "distnoted", "coreaudiod", "bluetoothd", "ControlCenter",
         "NotificationCenter", "SystemUIServer", "TextInputMenuAgent",
         "TextInputSwitcher", "PressAndHold", "SogouInput", "SCIM", "Siri",
-        "Siri AI", "cloudd", "bird", "nsurlsessiond", "UserEventAgent"
+        "Siri AI", "cloudd", "bird", "nsurlsessiond", "UserEventAgent",
     ]
 
     private static let systemPathPrefixes = [
@@ -388,16 +375,11 @@ enum SystemProbe {
         "/usr/libexec/",
         "/usr/sbin/",
         "/sbin/",
-        "/Library/Apple/"
+        "/Library/Apple/",
     ]
 
     private static let inputMethodKeywords = [
-        "InputMethod", "SogouInput", "SCIM", "BaiduInput", "Rime", "Squirrel"
-    ]
-
-    private static let knownOrphanHelperKeywords = [
-        "mcp", "node", "python", "uvicorn", "cagent", "vite", "webpack",
-        "esbuild", "tsx", "claude", "codex", "docker"
+        "InputMethod", "SogouInput", "SCIM", "BaiduInput", "Rime", "Squirrel",
     ]
 
     /// 读取进程真实物理内存占用（phys_footprint），与活动监视器一致；失败时回退 RSS。
@@ -438,11 +420,12 @@ enum SystemProbe {
         for line in output.split(separator: "\n") {
             let parts = line.split(maxSplits: 8, whereSeparator: { $0 == " " || $0 == "\t" })
             guard parts.count == 9,
-                  let pid = Int32(String(parts[0])),
-                  let ppid = Int32(String(parts[1])),
-                  let uid = UInt32(String(parts[2])),
-                  let cpu = Double(String(parts[4])),
-                  let rssKB = Int64(String(parts[7])) else { continue }
+                let pid = Int32(String(parts[0])),
+                let ppid = Int32(String(parts[1])),
+                let uid = UInt32(String(parts[2])),
+                let cpu = Double(String(parts[4])),
+                let rssKB = Int64(String(parts[7]))
+            else { continue }
 
             let state = String(parts[3])
             let elapsed = parseElapsedSeconds(String(parts[5]))
@@ -450,17 +433,18 @@ enum SystemProbe {
             let path = String(parts[8]).trimmingCharacters(in: .whitespaces)
             guard !(path as NSString).lastPathComponent.isEmpty else { continue }
 
-            rows.append(RawProcessRow(
-                pid: pid,
-                ppid: ppid,
-                uid: uid,
-                state: state,
-                cpu: cpu,
-                elapsedSeconds: elapsed,
-                cpuTimeSeconds: cpuTime,
-                rssKB: rssKB,
-                path: path
-            ))
+            rows.append(
+                RawProcessRow(
+                    pid: pid,
+                    ppid: ppid,
+                    uid: uid,
+                    state: state,
+                    cpu: cpu,
+                    elapsedSeconds: elapsed,
+                    cpuTimeSeconds: cpuTime,
+                    rssKB: rssKB,
+                    path: path
+                ))
             if ppid > 0 {
                 childCounts[ppid, default: 0] += 1
             }
@@ -473,11 +457,14 @@ enum SystemProbe {
             let bundleID = appMeta?.bundleIdentifier
 
             let isSystemPath = systemPathPrefixes.contains { row.path.hasPrefix($0) }
-            let isAppleService = binaryName.hasPrefix("com.apple.")
+            let isAppleService =
+                binaryName.hasPrefix("com.apple.")
                 || (bundleID?.hasPrefix("com.apple.") ?? false)
-            let isInputMethod = row.path.contains("/Input Methods/")
+            let isInputMethod =
+                row.path.contains("/Input Methods/")
                 || inputMethodKeywords.contains { row.path.contains($0) || binaryName.contains($0) }
-            let isProtectedName = protectedProcessNames.contains(binaryName)
+            let isProtectedName =
+                protectedProcessNames.contains(binaryName)
                 || protectedProcessNames.contains(displayName)
 
             let kind: ProcessKind
@@ -490,13 +477,14 @@ enum SystemProbe {
             }
 
             let ownedByUser = (row.uid == currentUID)
-            let isFatal = row.pid <= 1
+            let isFatal =
+                row.pid <= 1
                 || row.pid == currentPID
                 || fatalProcessNames.contains(binaryName)
                 || fatalProcessNames.contains(displayName)
 
             let policy: TerminatePolicy
-            if isFatal {
+            if isFatal || row.path.contains("/Library/SystemExtensions/") {
                 policy = .forbidden
             } else if !ownedByUser {
                 policy = .privilegedSystem
@@ -506,11 +494,12 @@ enum SystemProbe {
                 policy = .normal
             }
 
-            let isSessionDestructive = sessionDestructiveNames.contains(binaryName)
+            let isSessionDestructive =
+                sessionDestructiveNames.contains(binaryName)
                 || sessionDestructiveNames.contains(displayName)
 
             // 批量「释放内存」严格仅允许常规用户进程，绝对不自动包含系统/输入法/Apple XPC 进程。
-            let isSafeReleaseCandidate = (policy == .normal) && (kind != .system) && !isAppleService
+            let isSafeReleaseCandidate = (policy == .normal) && kind == .app && !isAppleService
 
             let rssBytes = row.rssKB * 1024
             let memoryBytes: Int64
@@ -539,7 +528,8 @@ enum SystemProbe {
                 kind: kind,
                 terminatePolicy: policy,
                 isSessionDestructive: isSessionDestructive,
-                isSafeReleaseCandidate: isSafeReleaseCandidate
+                isSafeReleaseCandidate: isSafeReleaseCandidate,
+                stamp: resolveFootprint == nil ? nil : ProcessStamp.read(row.pid)
             )
         }
     }
@@ -548,7 +538,8 @@ enum SystemProbe {
         limit: Int = 30,
         runningApps: [Int32: RunningAppMeta] = [:]
     ) -> (all: [ProcessItem], byCPU: [ProcessItem], byMemory: [ProcessItem], totalCount: Int) {
-        let result = Command.run("/bin/ps", ["-Ao", "pid=,ppid=,uid=,state=,%cpu=,etime=,time=,rss=,comm="], timeout: 3)
+        let result = Command.run(
+            "/bin/ps", ["-Ao", "pid=,ppid=,uid=,state=,%cpu=,etime=,time=,rss=,comm="], timeout: 3)
         guard result.succeeded else { return ([], [], [], 0) }
         let all = parseProcessOutput(
             result.output,
@@ -581,141 +572,6 @@ enum SystemProbe {
         return chain
     }
 
-    static func diagnoseFreezeSuspects(
-        allProcesses: [ProcessItem],
-        loadInfo: SystemLoadInfo,
-        memoryPressure: MemoryPressure,
-        memoryCompressedGB: Double,
-        memoryTotalGB: Double
-    ) -> (suspects: [FreezeSuspect], fanOuts: [(parent: ProcessItem?, ppid: Int32, childCount: Int)], kernelTaskHint: String?) {
-        var map: [Int32: ProcessItem] = [:]
-        var ppidCounts: [Int32: Int] = [:]
-        for p in allProcesses {
-            map[p.pid] = p
-            if p.ppid > 1 {
-                ppidCounts[p.ppid, default: 0] += 1
-            }
-        }
-
-        let fanOuts: [(parent: ProcessItem?, ppid: Int32, childCount: Int)] = ppidCounts
-            .filter { $0.value >= 5 }
-            .sorted { $0.value > $1.value }
-            .prefix(10)
-            .map { (parent: map[$0.key], ppid: $0.key, childCount: $0.value) }
-
-        var scoredSuspects: [(suspect: FreezeSuspect, score: Double)] = []
-        let highMemThreshold: Int64 = (memoryPressure == .normal)
-            ? 2 * 1_073_741_824
-            : 1_073_741_824
-
-        for p in allProcesses {
-            // 不可结束的保护内核/自身进程不进入可强杀嫌疑列表（kernel_task 单独走智能归因提示）
-            guard p.terminatePolicy != .forbidden else { continue }
-
-            var reasons: [String] = []
-            var severity: FreezeSeverity = .warning
-            var score: Double = 0
-
-            if p.isUninterruptible {
-                reasons.append("I/O 卡死 (U 状态)")
-                severity = .critical
-                score += 1_000
-            }
-            if p.isZombie {
-                reasons.append("僵尸进程 (Z 状态)")
-                score += 450
-            }
-            if p.isStopped {
-                reasons.append("已挂起暂停 (T 状态)")
-                score += 320
-            }
-            if p.cpu >= 80 {
-                reasons.append("CPU 飙高 (\(String(format: "%.0f%%", p.cpu)))")
-                if p.cpu >= 150 {
-                    severity = .critical
-                }
-                score += 300 + p.cpu
-            }
-            if p.cpuTimeSeconds >= 1_800 && p.cpu >= 30 {
-                reasons.append("持续高耗能 (累计 \(p.cpuTimeText))")
-                score += 180 + min(200, p.cpuTimeSeconds / 60)
-            }
-            if p.childCount >= 12 {
-                reasons.append("子进程风暴 (\(p.childCount) 个子进程)")
-                if p.childCount >= 25 {
-                    severity = .critical
-                }
-                score += 250 + Double(p.childCount * 8)
-            }
-            if p.memoryBytes >= highMemThreshold {
-                reasons.append("内存异常偏高 (\(p.memoryText))")
-                score += 150 + Double(p.memoryBytes) / 100_000_000.0
-            }
-
-            let lowerName = p.name.lowercased()
-            let lowerPath = p.executablePath.lowercased()
-            let isKnownHelper = knownOrphanHelperKeywords.contains {
-                lowerName.contains($0) || lowerPath.contains($0)
-            }
-            let isApple = p.name.hasPrefix("com.apple.") || (p.bundleIdentifier?.hasPrefix("com.apple.") ?? false)
-            if p.ppid == 1 && p.kind == .background && !isApple && p.elapsedSeconds >= 86_400 &&
-                (p.memoryBytes >= 500 * 1_048_576 || isKnownHelper) {
-                reasons.append("疑似长期残留孤儿进程 (运行 \(p.elapsedText))")
-                score += 200
-            }
-
-            guard !reasons.isEmpty else { continue }
-
-            let chain = parentChain(for: p.pid, in: map)
-            let chainText = chain.isEmpty
-                ? "父进程 PID \(p.ppid)"
-                : chain.map { "\($0.displayName)(\($0.pid))" }.joined(separator: " → ")
-
-            scoredSuspects.append((
-                suspect: FreezeSuspect(
-                    process: p,
-                    severity: severity,
-                    reasons: reasons,
-                    parentChainSummary: chainText
-                ),
-                score: score
-            ))
-        }
-
-        let suspects = scoredSuspects
-            .sorted {
-                if $0.suspect.severity != $1.suspect.severity {
-                    return $0.suspect.severity > $1.suspect.severity
-                }
-                return $0.score > $1.score
-            }
-            .prefix(20)
-            .map(\.suspect)
-
-        var kernelTaskHint: String?
-        if let kt = allProcesses.first(where: { $0.name == "kernel_task" }), kt.cpu >= 40 {
-            let compressedRatio = memoryTotalGB > 0 ? memoryCompressedGB / memoryTotalGB : 0
-            var cause = "设备散热或负载触发了系统保护"
-            if memoryPressure != .normal || compressedRatio >= 0.20 {
-                cause = "内存压缩过高（已压缩 \(String(format: "%.1f GB", memoryCompressedGB))，压力\(memoryPressure.label)）"
-            } else if loadInfo.thermalState == .serious || loadInfo.thermalState == .critical {
-                cause = "设备温度处于「\(loadInfo.thermalLabel)」状态，内核主动插入空转降频"
-            }
-            let topCulprit = suspects.first?.process.displayName
-                ?? allProcesses.first(where: { $0.pid != kt.pid && $0.terminatePolicy != .forbidden })?.displayName
-            let targetHint = topCulprit.map { "建议先强制结束「\($0)」等高占用进程来缓解源头压力。" } ?? "请优先关闭下方高占用或异常子进程。"
-            kernelTaskHint = "kernel_task 当前占用 \(kt.cpuText)，切勿尝试结束它！它是 macOS 的过热/内存保护机制，主因是\(cause)。\(targetHint)"
-        } else if loadInfo.loadRatio >= 1.5 && !allProcesses.contains(where: { $0.cpu >= 80 && $0.terminatePolicy != .forbidden }) {
-            let fanOutDesc = fanOuts.first.map {
-                let name = $0.parent?.displayName ?? "PID \($0.ppid)"
-                return "当前「\(name)」挂载了 \($0.childCount) 个子进程，"
-            } ?? ""
-            kernelTaskHint = "系统负载偏高（1 分钟负载 \(String(format: "%.1f", loadInfo.load1)) / \(loadInfo.logicalCores) 核），但无单一进程占满 CPU；\(fanOutDesc)通常意味着大量短生命周期小进程、子进程风暴或磁盘 I/O 阻塞。"
-        }
-
-        return (suspects: Array(suspects), fanOuts: fanOuts, kernelTaskHint: kernelTaskHint)
-    }
-
     // MARK: 设备档案、电池健康与用户开机自启项
 
     static func profile() -> SystemProfile {
@@ -742,15 +598,16 @@ enum SystemProbe {
     private static func batteryStatus() -> String {
         let result = Command.run("/usr/bin/pmset", ["-g", "batt"], timeout: 3)
         guard result.succeeded,
-              let line = result.output.split(separator: "\n").first(where: { $0.contains("%") }),
-              let range = line.range(of: "[0-9]+%", options: .regularExpression) else {
+            let line = result.output.split(separator: "\n").first(where: { $0.contains("%") }),
+            let range = line.range(of: "[0-9]+%", options: .regularExpression)
+        else {
             return "无电池信息（台式机或电源直连）"
         }
         let percent = String(line[range])
         let state: String
         if line.contains("charged") {
             state = "已充满"
-        } else if line.contains("charging") && !line.contains("discharging") {
+        } else if line.contains("charging") && !line.contains("discharging") && !line.contains("not charging") {
             state = "充电中"
         } else if result.output.contains("AC Power") {
             state = "电源供电"
@@ -769,8 +626,10 @@ enum SystemProbe {
         func extractInt(_ key: String) -> Int? {
             let pattern = "\"\(key)\"\\s*=\\s*([0-9]+)"
             guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: result.output, range: NSRange(result.output.startIndex..., in: result.output)),
-                  let range = Range(match.range(at: 1), in: result.output) else { return nil }
+                let match = regex.firstMatch(
+                    in: result.output, range: NSRange(result.output.startIndex..., in: result.output)),
+                let range = Range(match.range(at: 1), in: result.output)
+            else { return nil }
             return Int(result.output[range])
         }
 
@@ -804,11 +663,13 @@ enum SystemProbe {
     static func scanUserLaunchAgents() -> [LaunchAgentItem] {
         let agentsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents")
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: agentsDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
+        guard
+            let urls = try? FileManager.default.contentsOfDirectory(
+                at: agentsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )
+        else { return [] }
 
         let plistURLs = urls.filter { $0.pathExtension.lowercased() == "plist" }
         guard !plistURLs.isEmpty else { return [] }
@@ -848,7 +709,8 @@ enum SystemProbe {
         var items: [LaunchAgentItem] = []
         for url in plistURLs {
             guard let data = try? Data(contentsOf: url),
-                  let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            else {
                 continue
             }
             let label = (dict["Label"] as? String) ?? url.deletingPathExtension().lastPathComponent
@@ -867,15 +729,16 @@ enum SystemProbe {
             let exitCode = runtime?.exitStatus
             let isAbnormal = (exitCode != nil && exitCode != 0 && exitCode != -9 && runtime?.pid == nil)
 
-            items.append(LaunchAgentItem(
-                label: label,
-                plistPath: url.path,
-                programSummary: (program as NSString).lastPathComponent,
-                pid: runtime?.pid,
-                lastExitStatus: exitCode,
-                isEnabled: isEnabled,
-                isAbnormalExit: isAbnormal
-            ))
+            items.append(
+                LaunchAgentItem(
+                    label: label,
+                    plistPath: url.path,
+                    programSummary: (program as NSString).lastPathComponent,
+                    pid: runtime?.pid,
+                    lastExitStatus: exitCode,
+                    isEnabled: isEnabled,
+                    isAbnormalExit: isAbnormal
+                ))
         }
 
         return items.sorted {
