@@ -34,21 +34,21 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <strong>卡死急救中心 &amp; 8 项组件一键重启</strong><br/><br/>
-      <img src="docs/images/freeze-rescue.png" alt="卡死急救中心" />
+      <strong>卡顿诊断 &amp; 8 项系统组件一键重启</strong><br/><br/>
+      <img src="docs/images/freeze-rescue.png" alt="卡顿诊断" />
     </td>
     <td align="center" width="50%">
-      <strong>全量进程管理 &amp; 四级强杀策略</strong><br/><br/>
-      <img src="docs/images/process-manager.png" alt="全量进程管理" />
+      <strong>进程管理 &amp; 系统进程分级结束</strong><br/><br/>
+      <img src="docs/images/process-manager.png" alt="进程管理" />
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <strong>一键体检、过期缓存扫描 &amp; 深度空间清理</strong><br/><br/>
+      <strong>智能优化、异常进程处置 &amp; 深度清理</strong><br/><br/>
       <img src="docs/images/optimization.png" alt="清理与优化" />
     </td>
     <td align="center" width="50%">
-      <strong>菜单栏常驻极速急救弹窗</strong><br/><br/>
+      <strong>菜单栏常驻监测 &amp; 一键智能优化</strong><br/><br/>
       <img src="docs/images/menubar-rescue.png" alt="菜单栏极速急救" width="340" />
     </td>
   </tr>
